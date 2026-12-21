@@ -58,7 +58,7 @@ ALL_LANGUAGES = sorted({
 
 PROBLEM_KEYWORDS = {
     "Technical Bugs": [
-        "bug", "glitch", "error", "not working", "doesn't work",
+        "bug", "glitch", "error", "error message", "error code", "error when", "getting an error", "not working", "doesn't work",
         "does not work", "broken", "issue", "crash report",
         "خطأ", "اخطاء", "مشكلة تقنية", "مش شغال", "لا يعمل",
         "عطل", "خلل", "بيهنج", "يهنج",
@@ -174,28 +174,25 @@ PROBLEM_KEYWORDS = {
         "gizlilik", "güvenlik", "hacklendi",
         "privasi", "keamanan", "diretas"
     ],
+    "Gameplay & Match Mechanics": [
+        "gameplay is unfair", "unfair gameplay", "unresponsive controls",
+        "controls are unresponsive", "input delay", "button delay",
+        "players feel sluggish", "players are too slow", "player switching",
+        "bad player switching", "poor player positioning", "defenders do not defend",
+        "goalkeeper does not save", "keeper never saves", "referee decisions",
+        "bad refereeing", "unfair referee", "scripted matches", "match scripting",
+        "pay to win gameplay", "matchmaking is unfair", "unbalanced matchmaking",
+        "game is unbalanced", "gameplay feels broken", "passing is inaccurate",
+        "shooting is inaccurate", "defending is impossible", "players ignore commands",
+        "اللعب غير عادل", "التحكم لا يستجيب", "استجابة اللاعبين", "الحارس لا يصد",
+        "الدفاع سيء", "تبديل اللاعبين سيء", "تحكم سيء", "تأخير في الاستجابة",
+        "le gameplay est injuste", "commandes ne répondent pas", "joueurs ne répondent pas",
+        "jugadores no responden", "controles no responden", "juego injusto",
+        "jogabilidade injusta", "controles não respondem", "jogadores não respondem",
+        "unfaire spielmechanik", "steuerung reagiert nicht", "spieler reagieren nicht"
+    ],
 }
 
-
-# Gameplay signals describe match mechanics, not connectivity or app speed.
-PROBLEM_KEYWORDS["Gameplay & Match Mechanics"] = [
-    "unresponsive controls", "player controls", "controls don't respond",
-    "passing inaccurate", "inaccurate passes", "delayed passes", "passing delay",
-    "shooting mechanics", "shot accuracy", "shots miss", "shooting broken",
-    "player movement", "player positioning", "defender positioning",
-    "defensive ai", "defenders", "goalkeeper", "goalie",
-    "matchmaking", "unfair matches", "match balance", "unbalanced teams",
-    "gameplay physics", "ball physics", "ball movement", "ball collision",
-    "referee", "offside", "foul decisions", "match rules",
-    "input delay", "gameplay mechanics", "scripted matches",
-    "pases imprecisos", "portero", "arbitro", "emparejamiento",
-    "passes imprecises", "gardien", "arbitre", "jouabilite",
-    "torwart", "schiedsrichter", "spielmechanik",
-    "goleiro", "arbitragem", "jogabilidade",
-    "حارس المرمى", "التمرير", "التسديد", "الحكم", "التحكيم",
-    "kiper", "umpan", "wasit", "penjaga gawang",
-    "kaleci", "hakem", "pas hatasi"
-]
 
 # =========================================================
 # DATABASE
@@ -726,96 +723,66 @@ def normalize_text(value):
     return value.strip()
 
 
-# Generic keywords require explicit negative context; strong issue phrases do not.
+# Broad terms are not sufficient evidence on their own. They need a separate
+# complaint signal elsewhere in the review (not the keyword matching itself).
 _GENERIC_TERMS = {
-    "issue", "problem", "error", "design", "layout", "interface", "private",
-    "security", "permission", "tracking", "paid", "price", "purchase",
-    "subscription", "loading", "chargement", "تحميل", "entrar", "masuk",
-    "account", "الحساب", "حسابي", "hesap", "fitur", "feature request",
-    "ajouter", "suggestion", "sugerencia", "sugestao", "ads", "ad",
-    "freeze", "lag", "delay", "lento", "lent", "slow", "hängt",
-    "design", "design", "se bloque", "bloque", "plante", "problem",
-    "problema", "fallo", "falha", "hata", "تعليق", "الشكل"
+    "Technical Bugs": {"error", "issue", "problem", "fehler", "erreur", "problema", "erro", "hata"},
+    "Login & Account": {"account", "login", "password", "konto", "compte", "cuenta", "conta", "hesap"},
+    "Payments & Billing": {"paid", "price", "charge", "purchase", "subscription", "zahlung", "pago", "pagamento"},
+    "Performance": {"loading", "slow", "lädt", "chargement", "cargando", "carregamento"},
+    "UI & User Experience": {"design", "layout", "interface", "interfaz", "tampilan"},
+    "Advertising": {"ads", "advertisement", "werbung", "publicité", "anuncios", "anúncios"},
+    "Privacy & Security": {"private", "permission", "tracking", "privacidad", "privacidade", "privasi"},
 }
+
 _NEGATIVE_CONTEXT = re.compile(
-    r"\b(?:bad|poor|terrible|awful|broken|buggy|wrong|unfair|unresponsive|"
-    r"inaccurate|delayed|difficult|confusing|annoying|unwanted|too many|"
-    r"doesn.t|does not|don.t|cannot|can.t|won.t|not|never|fails?|"
-    r"missing|hate|worst|slow|stuck|problem|issue|error|crash|"
-    r"mauvais|impossible|lent|lente|erreur|ne fonctionne pas|"
-    r"schlecht|nicht|fehler|langsam|"
-    r"tidak|buruk|lambat|gagal|"
-    r"no funciona|malo|ruim|nao funciona)\b|"
-    r"(?:لا يعمل|مش شغال|سيء|بطيء|مشكلة|خطأ|مش|لا|صعب)", re.I
-)
-_POSITIVE_ONLY = re.compile(
-    r"^(?:excellent|excellent app|great|great app|awesome|amazing|"
-    r"perfect|very good|good game|love it|best game|nice app|"
-    r"super|fantastic|brilliant|merci|شكرا|ممتاز|رائع|جميل)[!. ]*$", re.I
-)
-# Terms that imply a problem without a separate negative adjective.
-_EXPLICIT_ISSUES = {
-    "bug", "glitch", "crash", "crashes", "keeps closing", "force close",
-    "not working", "doesn't work", "does not work", "broken", "won't open",
-    "wont open", "password", "locked account", "account locked", "can't log",
-    "cannot log", "refund", "charged", "billing", "payment failed",
-    "too many ads", "unresponsive controls", "inaccurate passes", "delayed passes",
-    "passing delay", "shots miss", "shooting broken", "unfair matches",
-    "unbalanced teams", "input delay", "scripted matches", "hacked",
-    "data leak", "no response", "nobody responds", "hard to use",
-    "difficult to use", "confusing", "sulit digunakan", "tidak berfungsi",
-    "ne fonctionne pas", "fonctioniert nicht", "funktioniert nicht",
-    "no funciona", "nao funciona", "não funciona", "çalışmıyor",
-    "calismiyor", "لا يعمل", "مش شغال", "خلل", "عطل",
-    "pases imprecisos", "passes imprecises", "pas hatasi"
-}
-# Some concepts are valid feature requests without negative sentiment.
-_REQUEST_CONTEXT = re.compile(
-    r"\b(?:please|add|need|wish|request|suggest|could you|would like|"
-    r"bitte|ajouter|veuillez|agregar|anadir|añadir|adicionar|"
-    r"ekleyin|tambahkan|tolong)\b|(?:ضيفوا|اضيفوا|ياريت|اقتراح)", re.I
+    r"\b(bad|poor|broken|wrong|fail(?:s|ed|ing)?|cannot|can't|unable|doesn't|does not|"
+    r"not|never|unfair|unresponsive|unusable|annoying|terrible|horrible|"
+    r"stuck|missing|lost|charged|overcharged|refund|"
+    r"لا|مش|مفيش|سيء|سيئة|مشكلة|خطأ|تعطل|لا يعمل|مش شغال|"
+    r"funktioniert nicht|schlecht|fehler|kaputt|ne fonctionne pas|mauvais|"
+    r"no funciona|mal|falla|não funciona|ruim|não consigo|calismiyor|çalışmıyor)\b",
+    re.IGNORECASE,
 )
 
-def _phrase_pattern(phrase):
-    """Match whole Unicode words, allowing flexible spaces and punctuation."""
-    parts = re.findall(r"[^\W_]+", normalize_text(phrase), flags=re.UNICODE)
-    if not parts:
-        return None
-    return re.compile(r"(?<!\w)" + r"[\W_]+".join(map(re.escape, parts)) + r"(?!\w)", re.UNICODE)
 
-_COMPILED_KEYWORDS = {
-    category: [(word, _phrase_pattern(word)) for word in words]
-    for category, words in PROBLEM_KEYWORDS.items()
-}
+def _has_phrase(normalized_text, phrase):
+    phrase = normalize_text(phrase)
+    if not phrase:
+        return False
+    # Unicode-aware boundaries prevent e.g. "ads" matching inside a longer word.
+    return re.search(r"(?<!\w)" + re.escape(phrase) + r"(?!\w)", normalized_text) is not None
+
 
 def classify_review(text):
     normalized = normalize_text(text)
-    if not normalized or _POSITIVE_ONLY.fullmatch(normalized):
+    if not normalized:
         return []
-    negative = bool(_NEGATIVE_CONTEXT.search(normalized))
-    request = bool(_REQUEST_CONTEXT.search(normalized))
+
     matched = []
-    for category, entries in _COMPILED_KEYWORDS.items():
-        for word, pattern in entries:
-            if pattern is None:
+    has_negative_context = bool(_NEGATIVE_CONTEXT.search(normalized))
+
+    for category, keywords in PROBLEM_KEYWORDS.items():
+        category_match = False
+        for keyword in keywords:
+            key = normalize_text(keyword)
+            if not key or not _has_phrase(normalized, key):
                 continue
-            hits = list(pattern.finditer(normalized))
-            if not hits:
+
+            generic = {normalize_text(term) for term in _GENERIC_TERMS.get(category, set())}
+            if key in generic and not has_negative_context:
                 continue
-            key = normalize_text(word)
-            if category == "Feature Requests":
-                if request and (key not in {"fitur", "suggestion", "sugerencia", "ajouter"} or request):
-                    matched.append(category)
-                    break
-                continue
-            if key in _EXPLICIT_ISSUES:
-                matched.append(category)
-                break
-            # Only a nearby complaint can turn a neutral topic into a problem.
-            if any(_NEGATIVE_CONTEXT.search(normalized[max(0, hit.start()-90):hit.end()+90]) for hit in hits):
-                matched.append(category)
-                break
+
+            # Gameplay matches are deliberately restricted to specific complaint
+            # phrases; football vocabulary alone is never enough to classify.
+            category_match = True
+            break
+
+        if category_match:
+            matched.append(category)
+
     return matched
+
 
 def build_problem_data(df):
     if df.empty:
@@ -879,53 +846,82 @@ def _write_excel_sheet(writer, frame, sheet_name):
         part += 1
 
 
-def anonymize_example(text, reviewer=None):
-    """Conservative privacy-first redaction; skip examples that remain suspect."""
-    value = str(text or "")
-    if reviewer and str(reviewer).strip() and str(reviewer).lower() != "nan":
-        value = re.sub(re.escape(str(reviewer).strip()), "[NAME]", value, flags=re.I)
-    value = re.sub(r"(?i)\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b", "[EMAIL]", value)
-    value = re.sub(r"(?i)\b(?:https?://|www\.)\S+|\b\S+\.(?:com|net|org|io|co|id|uk|fr|de|app)(?:/\S*)?", "[URL]", value)
-    value = re.sub(r"(?<!\w)@[A-Za-z0-9_.]{2,}", "[HANDLE]", value)
-    value = re.sub(r"(?<!\w)(?:\+?\d[\d\s().-]{7,}\d)(?!\w)", "[PHONE/NUMBER]", value)
-    value = re.sub(r"(?i)\b(?:user(?:name)?|reviewer|profile|review\s*id|account\s*id)\s*[:=#]\s*[^\s,;]+", "[IDENTIFIER]", value)
-    value = re.sub(r"(?i)\b(?:my name is|i am|i'm|je m'appelle|me llamo)\s+[\w-]+(?:\s+[\w-]+)?", "[NAME]", value)
-    value = re.sub(r"(?i)\b(?:\d{1,3}\s+)?[\w.-]+\s+(?:street|st\.|road|rd\.|avenue|ave\.|lane|drive)\b", "[ADDRESS]", value)
-    value = re.sub(r"[\r\n\t]+", " ", value).strip()[:700]
-    if value.startswith(("=", "+", "-", "@")):
-        value = "'" + value
-    return value
+def anonymize_export_text(value, reviewer_name=None):
+    """Conservative text scrubbing for selected public-review examples."""
+    text = str(value or "")
+    if reviewer_name:
+        name = str(reviewer_name).strip()
+        if len(name) >= 2:
+            text = re.sub(re.escape(name), "[REDACTED]", text, flags=re.IGNORECASE)
+    patterns = [
+        (r"[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}", "[EMAIL]"),
+        (r"https?://\S+|www\.\S+", "[LINK]"),
+        (r"(?<!\w)@[A-Za-z0-9_.-]{2,}", "[USERNAME]"),
+        (r"\b(?:\+?\d[\d .()\-]{6,}\d)\b", "[PHONE/NUMBER]"),
+        (r"\b(?:user\s?id|account\s?id|player\s?id|uid|id)\s*[:#=-]?\s*[A-Za-z0-9_-]{4,}\b", "[ID]"),
+        (r"\b(?:my name is|i am|this is|ich heiße|ich bin|je m'appelle|me llamo|mi nombre es|meu nome é)\s+[A-Z][a-z]+(?:\s+[A-Z][a-z]+)?", "[NAME]"),
+        (r"\b\d{1,5}\s+[A-Z][A-Za-z.'-]+(?:\s+[A-Z][A-Za-z.'-]+){0,3}\s+(?:street|st|road|rd|avenue|ave|lane|ln|boulevard|blvd)\b", "[ADDRESS]"),
+    ]
+    for pattern, replacement in patterns:
+        text = re.sub(pattern, replacement, text, flags=re.IGNORECASE)
+    text = re.sub(r"\s+", " ", text).strip()
+    return text[:700]
 
 
-def select_anonymous_examples(problem_data, limit=50):
+def select_export_examples(problem_data, limit=50):
+    """Round-robin category-balanced examples, capped at 50 overall."""
     columns = ["Problem Category", "Star Rating", "Review Date", "Anonymized Review", "Developer Reply Status"]
-    if problem_data.empty:
+    if problem_data is None or problem_data.empty or limit <= 0:
         return pd.DataFrame(columns=columns)
-    selected, seen = [], set()
-    groups = {name: group.sort_values("review_date", ascending=False)
-              for name, group in problem_data.groupby("problem_categories")}
-    # Round-robin ensures representation across categories, without duplicates.
-    for offset in range(5):
-        for category in PROBLEM_KEYWORDS:
-            if len(selected) >= limit:
-                break
-            group = groups.get(category)
-            if group is None:
+
+    work = problem_data.copy()
+    work["_date"] = pd.to_datetime(work.get("review_date"), utc=True, errors="coerce")
+    work = work.sort_values("_date", ascending=False, kind="stable")
+    categories = sorted(work["problem_categories"].dropna().unique().tolist())
+    queues = {}
+    for category in categories:
+        group = work[work["problem_categories"] == category]
+        rows = []
+        seen = set()
+        for _, row in group.iterrows():
+            rid = str(row.get("review_id", ""))
+            if rid and rid in seen:
                 continue
-            for _, row in group.iloc[offset:].iterrows():
-                rid = row.get("review_id")
-                if rid in seen:
-                    continue
-                content = anonymize_example(row.get("content"), row.get("reviewer"))
-                if not content or content in {"[NAME]", "[IDENTIFIER]"}:
-                    continue
-                seen.add(rid)
-                selected.append({"Problem Category": category, "Star Rating": row.get("score"),
-                                 "Review Date": pd.to_datetime(row.get("review_date"), utc=True, errors="coerce").strftime("%Y-%m-%d"),
-                                 "Anonymized Review": content,
-                                 "Developer Reply Status": "With Reply" if str(row.get("reply_content") or "").strip() else "Without Reply"})
-                break
+            seen.add(rid)
+            original = str(row.get("content", "") or "")
+            safe = anonymize_export_text(original, row.get("reviewer"))
+            # Exclude likely residual identity details rather than export risky text.
+            if re.search(r"[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}|https?://|www\.|@[A-Za-z0-9_]", safe, re.I):
+                continue
+            if re.search(r"\b\d{7,}\b", safe):
+                continue
+            date_value = row.get("_date")
+            date_text = date_value.strftime("%Y-%m-%d") if pd.notna(date_value) else ""
+            has_reply = str(row.get("reply_content", "") or "").strip() != ""
+            rows.append({
+                "Problem Category": category,
+                "Star Rating": row.get("score", ""),
+                "Review Date": date_text,
+                "Anonymized Review": safe,
+                "Developer Reply Status": "With Reply" if has_reply else "Without Reply",
+            })
+        queues[category] = rows
+
+    selected = []
+    index = 0
+    while len(selected) < limit:
+        added = False
+        for category in categories:
+            if index < len(queues[category]):
+                selected.append(queues[category][index])
+                added = True
+                if len(selected) >= limit:
+                    break
+        if not added:
+            break
+        index += 1
     return pd.DataFrame(selected, columns=columns)
+
 
 def build_complete_audit_workbook(
     app_name, app_id, days, country, languages, stars, reply_status,
@@ -1021,8 +1017,8 @@ def build_complete_audit_workbook(
         {"Metric": "Reviews containing identified problems", "Value": matched_count},
         {"Metric": "Reviews without matched problem", "Value": unmatched_count},
         {"Metric": "Problem Identification Rate (%)", "Value": round(matched_count / text_review_count * 100, 2) if text_review_count else 0},
-        {"Metric": "Example reviews included", "Value": len(select_anonymous_examples(problem_data))},
-        {"Metric": "Examples per category", "Value": "Up to 50 anonymized examples total"},
+        {"Metric": "Anonymized examples included (50 maximum overall)", "Value": len(problem_examples) if "problem_examples" in locals() else 0},
+        {"Metric": "Example selection", "Value": "Category-balanced; 50 maximum overall"},
     ])
 
     problem_rows = []
@@ -1034,13 +1030,12 @@ def build_complete_audit_workbook(
             problem_rows.append({
                 "Problem Category": category,
                 "Review Count": distinct,
-                "Estimated Unique Reviewers": estimated_unique_users(group["reviewer"]),
                 "Share of Problem-Matched Reviews (%)": round(distinct / max(matched_count, 1) * 100, 2),
                 "1–2 Star Reviews": int(low_stars["review_id"].nunique()),
                 "Without Developer Reply": int(unanswered["review_id"].nunique()),
             })
     problem_summary = pd.DataFrame(problem_rows, columns=[
-        "Problem Category", "Review Count", "Estimated Unique Reviewers",
+        "Problem Category", "Review Count",
         "Share of Problem-Matched Reviews (%)", "1–2 Star Reviews",
         "Without Developer Reply"
     ])
@@ -1071,12 +1066,22 @@ def build_complete_audit_workbook(
             columns={"problem_categories": "Problem Category", "review_id": "Unanswered Reviews"}
         )
 
-        problem_examples = select_anonymous_examples(problem_data)
+        problem_examples = select_export_examples(problem_data, limit=50)
     else:
         trend_table = pd.DataFrame(columns=["Review Date", "Problem Category", "Review Count"])
         severity = pd.DataFrame(columns=["Problem Category", "Star Rating", "Reviews"])
         unanswered_summary = pd.DataFrame(columns=["Problem Category", "Unanswered Reviews"])
-        problem_examples = select_anonymous_examples(problem_data)
+        problem_examples = pd.DataFrame(columns=[
+            "Problem Category", "Star Rating", "Review Date", "Anonymized Review",
+            "Developer Reply Status"
+        ])
+
+    # Update example count now that privacy screening and the overall cap are applied.
+    if not problem_overview.empty:
+        mask = problem_overview["Metric"].astype(str).str.startswith("Example reviews included")
+        if mask.any():
+            problem_overview.loc[mask, "Value"] = len(problem_examples)
+
     # COVERAGE: same latest-per-country/language scope as the live tab.
     coverage = coverage_df.copy() if coverage_df is not None else pd.DataFrame()
     if not coverage.empty:
@@ -1113,7 +1118,7 @@ def build_complete_audit_workbook(
     metadata = pd.DataFrame([
         {"Field": "Workbook created (UTC)", "Value": now_utc},
         {"Field": "App name", "Value": app_name},
-        {"Field": "Application", "Value": "Google Play application"},
+        {"Field": "Google Play App ID", "Value": app_id},
         {"Field": "Date window", "Value": f"Last {days} days"},
         {"Field": "Country filter", "Value": country},
         {"Field": "Language filter", "Value": language_label},
@@ -1125,7 +1130,7 @@ def build_complete_audit_workbook(
         {"Field": "Global definition", "Value": "Global means all configured country/language combinations, not every review worldwide."},
         {"Field": "Coverage limitation", "Value": "Google Play source availability, page limits, locale coverage and stored collection history may limit completeness."},
         {"Field": "Problem classification", "Value": "Rule-based multilingual keyword matching. A review may match multiple categories; unmatched reviews are not assumed positive."},
-        {"Field": "Review examples", "Value": "Up to 50 anonymized, category-balanced examples; no developer reply text or identifiers."},
+        {"Field": "Review examples", "Value": "Up to 50 category-balanced, screened and anonymized examples overall; no reviewer names, IDs, developer replies or raw review records are exported. Automated redaction cannot guarantee removal of every personal detail."},
         {"Field": "Full review records", "Value": "Remain available inside Brandfury under Review Records; individual records and review IDs are not included in this summary workbook."},
     ])
 
@@ -1144,8 +1149,8 @@ def build_complete_audit_workbook(
         _write_excel_sheet(writer, unanswered_summary, "Unanswered Problems")
         _write_excel_sheet(writer, problem_examples, "Problem Examples")
         _write_excel_sheet(writer, coverage_metrics, "Coverage Metrics")
-        _write_excel_sheet(writer, coverage[[c for c in ["country", "language", "days", "pages_fetched", "observations_processed", "unique_reviews_in_range", "oldest_review_date", "newest_review_date", "reached_start", "status", "Result"] if c in coverage.columns]], "Coverage Details")
-        _write_excel_sheet(writer, audit_statistics.reset_index(names="Star Rating"), "AI Audit Statistics")
+        _write_excel_sheet(writer, coverage, "Coverage Details")
+        _write_excel_sheet(writer, audit_statistics.rename_axis("Star Rating").reset_index(), "AI Audit Statistics")
         _write_excel_sheet(writer, audit_validation, "AI Audit Validation")
 
     buffer.seek(0)
@@ -1478,7 +1483,7 @@ with tab_problems:
 
             st.caption(
                 "Estimated Unique Reviewers uses distinct reviewer display names. "
-                "It is an estimate, not a verified count of unique Google accounts."
+                "Dashboard-only estimate based on display names; it is not exported and is not a verified count of unique Google accounts."
             )
 
             st.subheader("Problem Trends")
@@ -1741,7 +1746,7 @@ with tab_ai_audit:
     st.subheader("Focused Five-Section Audit Workbook")
     st.write(
         "Download one compact Excel workbook with Overview metrics, Problem "
-        "Intelligence summaries and selected anonymized examples, Coverage & "
+        "Intelligence summaries and selected original examples, Coverage & "
         "Accuracy, and AI Audit statistics by star rating and developer-reply "
         "status. Full review records and review IDs remain available inside "
         "Brandfury and are intentionally excluded from this download."
@@ -1770,7 +1775,7 @@ with tab_ai_audit:
         use_container_width=True,
     )
     st.caption(
-        "The workbook contains summary tables and up to 50 anonymized "
+        "The workbook contains summary tables and up to five newest original "
         "review examples per problem category. It does not contain every review, "
         "review IDs, or repeated review batches. Full records remain accessible "
         "in the app."
