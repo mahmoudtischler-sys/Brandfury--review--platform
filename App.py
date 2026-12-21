@@ -3,6 +3,7 @@ import time
 import uuid
 import re
 import unicodedata
+import json
 from datetime import datetime, timedelta, timezone
 from io import BytesIO
 
@@ -567,7 +568,170 @@ def load_data(app_id, days, country, languages, stars, reply_status):
             df["review_date"], utc=True, errors="coerce"
         )
     return df
+# =========================================================
+# LOAD AI AUDIT DATA
+# Includes all 1–5 star reviews, with and without replies.
+# Respects date, country and language filters only.
+# =========================================================
 
+def load_audit_data(app_id, days, country, languages):
+    conn = get_db()
+
+    cutoff = (
+        datetime.now(timezone.utc) - timedelta(days=days)
+    ).isoformat()
+
+    conditions = [
+        "r.app_id = ?",
+        "r.review_date >= ?",
+        "r.score BETWEEN 1 AND 5"
+    ]
+    params = [app_id, cutoff]
+
+    if country != "Global" or languages:
+        locale_conditions = []
+
+        if country != "Global":
+            locale_conditions.append("l.country = ?")
+            params.append(COUNTRIES[country]["code"])
+
+        if languages:
+            placeholders = ",".join("?" for _ in languages)
+            locale_conditions.append(
+                f"l.language IN ({placeholders})"
+            )
+            params.extend(languages)
+
+        locale_sql = " AND ".join(locale_conditions)
+
+        conditions.append(f"""
+            EXISTS (
+                SELECT 1
+                FROM review_locales l
+                WHERE l.app_id = r.app_id
+                AND l.review_id = r.review_id
+                AND {locale_sql}
+            )
+        """)
+
+    query = """
+        SELECT
+            r.*,
+            (
+                SELECT GROUP_CONCAT(
+                    DISTINCT l.country || '/' || l.language
+                )
+                FROM review_locales l
+                WHERE l.app_id = r.app_id
+                AND l.review_id = r.review_id
+            ) AS collected_locales
+        FROM reviews r
+        WHERE
+    """ + " AND ".join(conditions) + """
+        ORDER BY r.review_date DESC
+    """
+
+    audit_df = pd.read_sql_query(
+        query, conn, params=params
+    )
+    conn.close()
+
+    if not audit_df.empty:
+        audit_df["review_date"] = pd.to_datetime(
+            audit_df["review_date"],
+            utc=True,
+            errors="coerce"
+        )
+
+    return audit_df
+
+
+def calculate_audit_statistics(audit_df):
+    """Return exact 1–5 star counts split by developer-reply status."""
+    star_order = [1, 2, 3, 4, 5]
+    columns = ["With Reply", "Without Reply", "Total"]
+
+    if audit_df.empty:
+        empty = pd.DataFrame(0, index=star_order, columns=columns)
+        empty.index = [f"{star} star" for star in star_order]
+        empty.loc["Total"] = 0
+        return empty
+
+    work = audit_df.copy()
+    work["_has_reply"] = (
+        work["reply_content"].fillna("").astype(str).str.strip().ne("")
+    )
+
+    counts = (
+        work.groupby(["score", "_has_reply"])
+        .size()
+        .unstack(fill_value=0)
+        .reindex(index=star_order, fill_value=0)
+        .reindex(columns=[True, False], fill_value=0)
+    )
+    counts.columns = ["With Reply", "Without Reply"]
+    counts["Total"] = counts["With Reply"] + counts["Without Reply"]
+    counts.index = [f"{star} star" for star in star_order]
+    counts.loc["Total"] = counts.sum(numeric_only=True)
+
+    return counts.astype(int)
+
+
+def build_ai_audit_export(audit_df, statistics, app_name, app_id, days, country, languages, total_reviews=None, chunk_number=None, total_chunks=None):
+    """Build a copy/paste audit export from one chunk of the audit dataset."""
+    language_label = ", ".join(languages) if languages else "All available languages"
+    lines = [
+        "BRANDFURY REVIEW INTELLIGENCE — AI AUDIT EXPORT",
+        f"App name: {app_name}",
+        f"Google Play App ID: {app_id}",
+        f"Date range: Last {days} days",
+        f"Country: {country}",
+        f"Language filter: {language_label}",
+        f"Total unique stored reviews in the full audit dataset: {(total_reviews if total_reviews is not None else len(audit_df)):,}",
+        (f"Review record chunk: {chunk_number} of {total_chunks}" if chunk_number is not None else "Review record chunk: complete dataset"),
+        f"Records included in this pasted chunk: {len(audit_df):,}",
+        "Sidebar star-rating filter: IGNORED (all 1–5 star ratings included)",
+        "Sidebar developer-reply filter: IGNORED (with and without replies included)",
+        "",
+        "STAR RATING × DEVELOPER REPLY STATISTICS",
+        statistics.to_csv(sep="\t", index=True),
+        "",
+        "REVIEW RECORDS (one JSON object per review)",
+        "Each record is one stored review ID. Empty developer_reply means no developer reply is stored.",
+    ]
+
+    export_columns = [
+        "review_id", "reviewer", "score", "content", "review_date",
+        "app_version", "reply_content", "reply_date", "collected_locales"
+    ]
+    available_columns = [c for c in export_columns if c in audit_df.columns]
+
+    for _, row in audit_df[available_columns].iterrows():
+        record = {}
+        for column in available_columns:
+            value = row[column]
+            if pd.isna(value):
+                value = None
+            elif isinstance(value, pd.Timestamp):
+                value = value.isoformat()
+            elif hasattr(value, "item"):
+                value = value.item()
+            record[column] = value
+        record["reply_status"] = (
+            "With Reply"
+            if str(record.get("reply_content") or "").strip()
+            else "Without Reply"
+        )
+        lines.append(json.dumps(record, ensure_ascii=False, default=str))
+
+    lines.extend([
+        "",
+        "DATA SCOPE & LIMITATION",
+        "This export contains reviews currently stored in Brandfury's local database that match the selected app, date range, country, and language filters.",
+        "It does not prove that Google Play exposed every review worldwide or every review ever submitted.",
+        "Problem labels are rule-based keyword matches and should be validated before business conclusions are drawn."
+    ])
+    return "\n".join(lines)
 
 # =========================================================
 # PROBLEM CLASSIFICATION
@@ -778,11 +942,16 @@ df = load_data(
     app_id, days, country, languages, stars, reply_status
 )
 
-tab_overview, tab_problems, tab_coverage, tab_reviews = st.tabs([
+# AI Audit data deliberately ignores the sidebar star and reply-status filters.
+audit_df = load_audit_data(app_id, days, country, languages)
+audit_statistics = calculate_audit_statistics(audit_df)
+
+tab_overview, tab_problems, tab_coverage, tab_reviews, tab_ai_audit = st.tabs([
     "Overview",
     "Problem Intelligence",
     "Coverage & Accuracy",
-    "Review Records"
+    "Review Records",
+    "AI Audit Export"
 ])
 
 
@@ -1214,6 +1383,81 @@ with tab_reviews:
             data=excel_buffer.getvalue(),
             file_name=f"{app_name}_reviews.xlsx",
             mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+        )
+
+
+# =========================================================
+# AI AUDIT EXPORT TAB
+# =========================================================
+
+with tab_ai_audit:
+    st.header("AI Audit Export")
+    st.caption(
+        "This export uses one consistent dataset and ignores the sidebar's "
+        "star-rating and developer-reply filters. Date, country, and language "
+        "filters remain active."
+    )
+
+    st.subheader("Star Rating × Developer Reply Statistics")
+    st.dataframe(
+        audit_statistics,
+        use_container_width=True,
+        hide_index=False
+    )
+
+    audit_total = int(audit_statistics.loc["Total", "Total"])
+    reply_total = int(audit_statistics.loc["Total", "With Reply"])
+    no_reply_total = int(audit_statistics.loc["Total", "Without Reply"])
+
+    m1, m2, m3 = st.columns(3)
+    m1.metric("Total Audit Reviews", f"{audit_total:,}")
+    m2.metric("With Developer Reply", f"{reply_total:,}")
+    m3.metric("Without Developer Reply", f"{no_reply_total:,}")
+
+    if reply_total + no_reply_total == audit_total:
+        st.success("Validation passed: reply-status counts equal the audit review total.")
+    else:
+        st.error("Validation failed: reply-status counts do not equal the audit review total.")
+
+    if audit_total == 0:
+        st.info("No stored reviews match the selected app, date range, country, and language filters.")
+    else:
+        st.subheader("Copy/Paste Audit Data")
+        chunk_size = 100
+        total_chunks = (audit_total + chunk_size - 1) // chunk_size
+        selected_chunk = st.selectbox(
+            "Select review batch",
+            options=list(range(1, total_chunks + 1)),
+            format_func=lambda number: (
+                f"Batch {number} of {total_chunks} "
+                f"(reviews {(number - 1) * chunk_size + 1:,}–"
+                f"{min(number * chunk_size, audit_total):,})"
+            )
+        )
+        start = (selected_chunk - 1) * chunk_size
+        end = min(start + chunk_size, audit_total)
+        audit_chunk = audit_df.iloc[start:end].copy()
+        audit_export_text = build_ai_audit_export(
+            audit_chunk, audit_statistics, app_name, app_id, days, country,
+            languages, total_reviews=audit_total,
+            chunk_number=selected_chunk, total_chunks=total_chunks
+        )
+        st.write(
+            f"This batch contains {len(audit_chunk):,} review records. "
+            f"There are {total_chunks} batches in total. The complete statistics "
+            "are repeated in every batch so each pasted section has its context. "
+            "Click inside the text area, select all, and copy."
+        )
+        st.text_area(
+            "AI audit export batch",
+            value=audit_export_text,
+            height=520
+        )
+        st.download_button(
+            f"Download AI Audit Batch {selected_chunk} (.txt)",
+            data=audit_export_text.encode("utf-8"),
+            file_name=f"{app_name}_AI_Audit_Batch_{selected_chunk}_of_{total_chunks}.txt",
+            mime="text/plain"
         )
 
 
