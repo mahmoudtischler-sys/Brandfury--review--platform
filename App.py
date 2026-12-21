@@ -183,13 +183,24 @@ PROBLEM_KEYWORDS = {
 # =========================================================
 
 def get_db():
-    conn = sqlite3.connect(DB_PATH, check_same_thread=False)
+    # Give concurrent Streamlit sessions time to finish their writes.
+    # WAL allows readers to continue while a writer is committing.
+    conn = sqlite3.connect(
+        DB_PATH,
+        timeout=30,
+        check_same_thread=False
+    )
     conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA busy_timeout = 30000")
     return conn
 
 
 def initialize_db():
     conn = get_db()
+    # Set journal mode once during database initialization, not on every
+    # connection. This reduces reader/writer lock conflicts on Streamlit.
+    conn.execute("PRAGMA journal_mode = WAL")
+    conn.execute("PRAGMA synchronous = NORMAL")
 
     conn.execute("""
         CREATE TABLE IF NOT EXISTS reviews (
@@ -327,8 +338,10 @@ def save_reviews(app_id, country, language, records):
 
         saved += 1
 
-    conn.commit()
-    conn.close()
+    try:
+        conn.commit()
+    finally:
+        conn.close()
     return saved
 
 
@@ -356,8 +369,10 @@ def save_collection_run(data):
         data["newest_review_date"], int(data["reached_start"]),
         data["stop_reason"], data["status"], data["error_message"]
     ))
-    conn.commit()
-    conn.close()
+    try:
+        conn.commit()
+    finally:
+        conn.close()
 
 
 def load_coverage(app_id, days):
