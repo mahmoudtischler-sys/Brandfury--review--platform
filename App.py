@@ -848,7 +848,7 @@ def build_complete_audit_workbook(
     # REVIEW RECORDS: provide a compact scope summary; individual rows and IDs stay in-app.
     if overview_total:
         review_records_summary = pd.DataFrame([
-            {"Metric": "Review Records matching current filters", "Value": overview_total},
+            {"Metric": "Review Records in selected audit scope", "Value": overview_total},
             {"Metric": "Records with developer reply", "Value": with_reply},
             {"Metric": "Records without developer reply", "Value": overview_total - with_reply},
             {"Metric": "Individual review rows included in workbook", "Value": 0},
@@ -857,7 +857,7 @@ def build_complete_audit_workbook(
         ])
     else:
         review_records_summary = pd.DataFrame([
-            {"Metric": "Review Records matching current filters", "Value": 0},
+            {"Metric": "Review Records in selected audit scope", "Value": 0},
             {"Metric": "Records with developer reply", "Value": 0},
             {"Metric": "Records without developer reply", "Value": 0},
             {"Metric": "Individual review rows included in workbook", "Value": 0},
