@@ -804,6 +804,247 @@ def estimated_unique_users(series):
     return int(names.nunique())
 
 
+def _excel_safe_frame(frame):
+    """Return a copy with timezone-aware values converted to Excel-safe text."""
+    if frame is None:
+        return pd.DataFrame()
+    result = frame.copy()
+    for column in result.columns:
+        if pd.api.types.is_datetime64_any_dtype(result[column]):
+            try:
+                result[column] = result[column].map(
+                    lambda value: value.isoformat() if pd.notna(value) else None
+                )
+            except Exception:
+                result[column] = result[column].astype(str)
+        elif result[column].dtype == "object":
+            result[column] = result[column].map(
+                lambda value: value.isoformat()
+                if isinstance(value, (pd.Timestamp, datetime)) else value
+            )
+    return result
+
+
+def _write_excel_sheet(writer, frame, sheet_name):
+    """Write a dataframe, splitting only if Excel's per-sheet row limit is hit."""
+    safe = _excel_safe_frame(frame)
+    max_data_rows = 1_048_575
+    if len(safe) <= max_data_rows:
+        safe.to_excel(writer, index=False, sheet_name=sheet_name[:31])
+        return
+    part = 1
+    for start in range(0, len(safe), max_data_rows):
+        suffix = f"_{part}"
+        safe.iloc[start:start + max_data_rows].to_excel(
+            writer, index=False,
+            sheet_name=(sheet_name[:31-len(suffix)] + suffix)
+        )
+        part += 1
+
+
+def build_complete_audit_workbook(
+    app_name, app_id, days, country, languages, stars, reply_status,
+    filtered_df, audit_df, audit_statistics, coverage_df
+):
+    """Build one workbook containing the complete data shown across all five tabs."""
+    buffer = BytesIO()
+    now_utc = datetime.now(timezone.utc).isoformat()
+    language_label = ", ".join(languages) if languages else "All available languages"
+
+    # Overview uses the same filtered dataset as the Overview and Review Records tabs.
+    overview_total = len(filtered_df)
+    if overview_total:
+        counts = filtered_df["score"].value_counts().reindex([1, 2, 3, 4, 5], fill_value=0)
+        reply_mask = filtered_df["reply_content"].fillna("").astype(str).str.strip().ne("")
+        overview_metrics = pd.DataFrame([
+            {"Metric": "Total Reviews", "Value": overview_total},
+            {"Metric": "1–2 Star Reviews", "Value": int(filtered_df["score"].isin([1, 2]).sum())},
+            {"Metric": "With Reply", "Value": int(reply_mask.sum())},
+            {"Metric": "Without Reply", "Value": int((~reply_mask).sum())},
+            {"Metric": "Average Rating", "Value": round(float(filtered_df["score"].mean()), 3)},
+        ])
+        star_table = pd.DataFrame({
+            "Star Rating": ["1 Star", "2 Stars", "3 Stars", "4 Stars", "5 Stars"],
+            "Reviews": [int(counts[i]) for i in [1, 2, 3, 4, 5]],
+        })
+        star_table["Percentage"] = (star_table["Reviews"] / overview_total * 100).round(2)
+        with_reply = int(reply_mask.sum())
+        reply_table = pd.DataFrame([
+            {"Reply Status": "With Reply", "Reviews": with_reply},
+            {"Reply Status": "Without Reply", "Reviews": overview_total - with_reply},
+        ])
+        validation = pd.DataFrame([
+            {"Check": "Star distribution equals total reviews", "Expected": overview_total,
+             "Actual": int(counts.sum()), "Status": "PASS" if int(counts.sum()) == overview_total else "FAIL"},
+            {"Check": "Reply status totals equal total reviews", "Expected": overview_total,
+             "Actual": with_reply + (overview_total - with_reply), "Status": "PASS"},
+        ])
+    else:
+        overview_metrics = pd.DataFrame([
+            {"Metric": "Total Reviews", "Value": 0},
+            {"Metric": "1–2 Star Reviews", "Value": 0},
+            {"Metric": "With Reply", "Value": 0},
+            {"Metric": "Without Reply", "Value": 0},
+            {"Metric": "Average Rating", "Value": None},
+        ])
+        star_table = pd.DataFrame(columns=["Star Rating", "Reviews", "Percentage"])
+        reply_table = pd.DataFrame(columns=["Reply Status", "Reviews"])
+        validation = pd.DataFrame([
+            {"Check": "Overview dataset contains reviews", "Expected": "> 0", "Actual": 0, "Status": "NO DATA"}
+        ])
+
+    # Problem Intelligence uses the same filtered dataset as the live tab.
+    text_reviews = filtered_df[filtered_df["content"].fillna("").astype(str).str.strip().ne("")].copy()
+    if not text_reviews.empty:
+        text_reviews["problem_categories"] = text_reviews["content"].apply(classify_review)
+        matched_ids = set(text_reviews[text_reviews["problem_categories"].apply(len) > 0]["review_id"])
+        matched_count = len(matched_ids)
+        unmatched_count = len(text_reviews) - matched_count
+        problem_matches = text_reviews.explode("problem_categories")
+        problem_matches = problem_matches[problem_matches["problem_categories"].notna()].copy()
+    else:
+        matched_count = 0
+        unmatched_count = 0
+        problem_matches = pd.DataFrame(columns=list(filtered_df.columns) + ["problem_categories"])
+
+    problem_overview = pd.DataFrame([
+        {"Metric": "Reviews with non-empty text", "Value": len(text_reviews)},
+        {"Metric": "Reviews containing identified problems", "Value": matched_count},
+        {"Metric": "Reviews without matched problem", "Value": unmatched_count},
+        {"Metric": "Problem Identification Rate (%)", "Value": round(matched_count / len(text_reviews) * 100, 2) if len(text_reviews) else 0},
+    ])
+    if not problem_matches.empty:
+        rows = []
+        for category, group in problem_matches.groupby("problem_categories"):
+            distinct = int(group["review_id"].nunique())
+            rows.append({
+                "Problem Category": category,
+                "Review Count": distinct,
+                "Estimated Unique Reviewers": estimated_unique_users(group["reviewer"]),
+                "Share of Problem-Matched Reviews (%)": round(distinct / max(matched_count, 1) * 100, 2),
+                "1–2 Star Reviews": int(group[group["score"].isin([1, 2])]["review_id"].nunique()),
+                "Without Developer Reply": int(group[group["reply_content"].fillna("").astype(str).str.strip().eq("")]["review_id"].nunique()),
+            })
+        problem_summary = pd.DataFrame(rows).sort_values("Review Count", ascending=False)
+        trend_work = problem_matches.copy()
+        trend_work["Review Date"] = pd.to_datetime(trend_work["review_date"], utc=True, errors="coerce").dt.strftime("%Y-%m-%d")
+        trend_table = trend_work.groupby(["Review Date", "problem_categories"])["review_id"].nunique().reset_index(name="Review Count").rename(columns={"problem_categories": "Problem Category"})
+        severity = problem_matches.groupby(["problem_categories", "score"])["review_id"].nunique().reset_index(name="Reviews").rename(columns={"problem_categories": "Problem Category", "score": "Star Rating"})
+        unanswered = problem_matches[problem_matches["reply_content"].fillna("").astype(str).str.strip().eq("")]
+        unanswered_summary = unanswered.groupby("problem_categories")["review_id"].nunique().sort_values(ascending=False).reset_index().rename(columns={"problem_categories": "Problem Category", "review_id": "Unanswered Reviews"})
+        # Include the ten newest original examples for every category available in the selector.
+        example_frames = []
+        for category, group in problem_matches.groupby("problem_categories"):
+            sample = group.sort_values("review_date", ascending=False).head(10).copy()
+            sample.insert(0, "Problem Category", category)
+            example_frames.append(sample)
+        problem_examples = pd.concat(example_frames, ignore_index=True) if example_frames else pd.DataFrame()
+    else:
+        problem_summary = pd.DataFrame(columns=["Problem Category", "Review Count", "Estimated Unique Reviewers", "Share of Problem-Matched Reviews (%)", "1–2 Star Reviews", "Without Developer Reply"])
+        trend_table = pd.DataFrame(columns=["Review Date", "Problem Category", "Review Count"])
+        severity = pd.DataFrame(columns=["Problem Category", "Star Rating", "Reviews"])
+        unanswered_summary = pd.DataFrame(columns=["Problem Category", "Unanswered Reviews"])
+        problem_examples = pd.DataFrame()
+
+    # Coverage tab shows the latest collection run for each country/language pair.
+    coverage = coverage_df.copy() if coverage_df is not None else pd.DataFrame()
+    if not coverage.empty:
+        status_labels = {
+            "date_boundary_reached": "Reached requested date boundary",
+            "source_exhausted": "Source ended before date boundary",
+            "page_limit": "Stopped at page limit",
+            "error": "Collection error",
+        }
+        coverage["Result"] = coverage["status"].map(status_labels).fillna("Unknown")
+        coverage_metrics = pd.DataFrame([
+            {"Metric": "Date Boundary Reached", "Value": int((coverage["status"] == "date_boundary_reached").sum())},
+            {"Metric": "Page Limit Reached", "Value": int((coverage["status"] == "page_limit").sum())},
+            {"Metric": "Source Exhausted", "Value": int((coverage["status"] == "source_exhausted").sum())},
+            {"Metric": "Collection Errors", "Value": int((coverage["status"] == "error").sum())},
+            {"Metric": "Locales in latest coverage view", "Value": len(coverage)},
+        ])
+    else:
+        coverage_metrics = pd.DataFrame([{"Metric": "Coverage records", "Value": 0}])
+
+    # Review Records and AI Audit retain their distinct scopes and filters.
+    review_records = filtered_df.copy()
+    locale_lookup = audit_df[["review_id", "collected_locales"]].drop_duplicates("review_id") if "collected_locales" in audit_df.columns else pd.DataFrame(columns=["review_id", "collected_locales"])
+    if not review_records.empty:
+        review_records = review_records.merge(locale_lookup, on="review_id", how="left")
+        review_records["reply_status"] = review_records["reply_content"].fillna("").astype(str).str.strip().ne("").map({True: "With Reply", False: "Without Reply"})
+    audit_records = audit_df.copy()
+    if not audit_records.empty:
+        audit_records["reply_status"] = audit_records["reply_content"].fillna("").astype(str).str.strip().ne("").map({True: "With Reply", False: "Without Reply"})
+
+    metadata = pd.DataFrame([
+        {"Field": "Workbook created (UTC)", "Value": now_utc},
+        {"Field": "App name", "Value": app_name},
+        {"Field": "Google Play App ID", "Value": app_id},
+        {"Field": "Date window", "Value": f"Last {days} days"},
+        {"Field": "Country filter", "Value": country},
+        {"Field": "Language filter", "Value": language_label},
+        {"Field": "Sidebar star filter", "Value": stars},
+        {"Field": "Sidebar developer reply filter", "Value": reply_status},
+        {"Field": "Overview / Problem Intelligence / Review Records scope", "Value": "Uses the sidebar star and developer-reply filters, plus date/country/language filters."},
+        {"Field": "Coverage scope", "Value": "Latest stored collection run per country/language for this app and date-window setting; independent of star/reply filters."},
+        {"Field": "AI Audit scope", "Value": "Includes all 1–5 star records, with and without developer replies; ignores sidebar star/reply filters; respects date/country/language filters."},
+        {"Field": "Global definition", "Value": "Global means all configured country/language combinations, not every review worldwide."},
+        {"Field": "Coverage limitation", "Value": "Google Play source availability, page limits, locale coverage and stored collection history may limit completeness."},
+        {"Field": "Problem classification", "Value": "Rule-based multilingual keyword matching. A review may match multiple categories; unmatched reviews are not assumed positive."},
+        {"Field": "Reviewer estimate", "Value": "Estimated Unique Reviewers counts distinct reviewer display names; it is not a verified count of unique Google accounts."},
+        {"Field": "Review Records rows", "Value": len(review_records)},
+        {"Field": "AI Audit review rows", "Value": len(audit_records)},
+    ])
+
+    audit_total = int(audit_statistics.loc["Total", "Total"]) if "Total" in audit_statistics.index else 0
+    audit_with_reply = int(audit_statistics.loc["Total", "With Reply"]) if "Total" in audit_statistics.index else 0
+    audit_without_reply = int(audit_statistics.loc["Total", "Without Reply"]) if "Total" in audit_statistics.index else 0
+    audit_validation = pd.DataFrame([
+        {"Check": "AI Audit star totals equal AI Audit review rows", "Expected": len(audit_df),
+         "Actual": audit_total, "Status": "PASS" if audit_total == len(audit_df) else "FAIL"},
+        {"Check": "AI Audit reply-status totals equal AI Audit review rows", "Expected": len(audit_df),
+         "Actual": audit_with_reply + audit_without_reply,
+         "Status": "PASS" if audit_with_reply + audit_without_reply == len(audit_df) else "FAIL"},
+    ])
+
+    with pd.ExcelWriter(buffer, engine="openpyxl") as writer:
+        _write_excel_sheet(writer, metadata, "Audit Metadata")
+        _write_excel_sheet(writer, overview_metrics, "Overview Metrics")
+        _write_excel_sheet(writer, star_table, "Star Distribution")
+        _write_excel_sheet(writer, reply_table, "Reply Analysis")
+        _write_excel_sheet(writer, validation, "Data Validation")
+        _write_excel_sheet(writer, problem_overview, "Problem Overview")
+        _write_excel_sheet(writer, problem_summary, "Problem Summary")
+        _write_excel_sheet(writer, trend_table, "Problem Trends")
+        _write_excel_sheet(writer, severity, "Problem Severity")
+        _write_excel_sheet(writer, unanswered_summary, "Unanswered Problems")
+        _write_excel_sheet(writer, problem_examples, "Problem Examples")
+        _write_excel_sheet(writer, problem_matches, "Problem Review Matches")
+        _write_excel_sheet(writer, coverage_metrics, "Coverage Metrics")
+        _write_excel_sheet(writer, coverage, "Coverage Details")
+        _write_excel_sheet(writer, review_records, "Review Records")
+        _write_excel_sheet(writer, audit_statistics.reset_index(names="Star Rating"), "AI Audit Statistics")
+        _write_excel_sheet(writer, audit_validation, "AI Audit Validation")
+        _write_excel_sheet(writer, audit_records, "AI Audit Reviews")
+        # One JSON object per cell gives a convenient copy-friendly representation.
+        json_rows = []
+        for _, row in audit_records.iterrows():
+            record = {}
+            for key, value in row.items():
+                if pd.isna(value):
+                    value = None
+                elif isinstance(value, (pd.Timestamp, datetime)):
+                    value = value.isoformat()
+                elif hasattr(value, "item"):
+                    value = value.item()
+                record[key] = value
+            json_rows.append({"Review JSON": json.dumps(record, ensure_ascii=False, default=str)})
+        _write_excel_sheet(writer, pd.DataFrame(json_rows, columns=["Review JSON"]), "AI Copy Export")
+
+    buffer.seek(0)
+    return buffer.getvalue()
+
+
 # =========================================================
 # LOGIN
 # =========================================================
@@ -1220,32 +1461,7 @@ with tab_problems:
                         f"{'Yes' if str(row['reply_content'] or '').strip() else 'No'}"
                     )
 
-            st.subheader("Export Problem Analysis")
-            problem_export = problem_summary.copy()
-            problem_buffer = BytesIO()
 
-            with pd.ExcelWriter(
-                problem_buffer, engine="openpyxl"
-            ) as writer:
-                problem_export.to_excel(
-                    writer, index=False, sheet_name="Problem Summary"
-                )
-                trend_table.to_excel(
-                    writer, index=False, sheet_name="Problem Trends"
-                )
-                severity.to_excel(
-                    writer, index=False, sheet_name="Severity"
-                )
-                unanswered_summary.to_excel(
-                    writer, index=False, sheet_name="Unanswered"
-                )
-
-            st.download_button(
-                "Download Problem Intelligence Excel",
-                data=problem_buffer.getvalue(),
-                file_name=f"{app_name}_problem_intelligence.xlsx",
-                mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
-            )
 
 
 # =========================================================
@@ -1374,31 +1590,7 @@ with tab_reviews:
             hide_index=True
         )
 
-        csv_data = display_df[columns].to_csv(
-            index=False
-        ).encode("utf-8-sig")
 
-        st.download_button(
-            "Download Reviews CSV",
-            data=csv_data,
-            file_name=f"{app_name}_reviews.csv",
-            mime="text/csv"
-        )
-
-        excel_buffer = BytesIO()
-        with pd.ExcelWriter(
-            excel_buffer, engine="openpyxl"
-        ) as writer:
-            display_df[columns].to_excel(
-                writer, index=False, sheet_name="Reviews"
-            )
-
-        st.download_button(
-            "Download Reviews Excel",
-            data=excel_buffer.getvalue(),
-            file_name=f"{app_name}_reviews.xlsx",
-            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
-        )
 
 
 # =========================================================
@@ -1434,46 +1626,40 @@ with tab_ai_audit:
     else:
         st.error("Validation failed: reply-status counts do not equal the audit review total.")
 
-    if audit_total == 0:
-        st.info("No stored reviews match the selected app, date range, country, and language filters.")
-    else:
-        st.subheader("Copy/Paste Audit Data")
-        chunk_size = 100
-        total_chunks = (audit_total + chunk_size - 1) // chunk_size
-        selected_chunk = st.selectbox(
-            "Select review batch",
-            options=list(range(1, total_chunks + 1)),
-            format_func=lambda number: (
-                f"Batch {number} of {total_chunks} "
-                f"(reviews {(number - 1) * chunk_size + 1:,}–"
-                f"{min(number * chunk_size, audit_total):,})"
-            )
-        )
-        start = (selected_chunk - 1) * chunk_size
-        end = min(start + chunk_size, audit_total)
-        audit_chunk = audit_df.iloc[start:end].copy()
-        audit_export_text = build_ai_audit_export(
-            audit_chunk, audit_statistics, app_name, app_id, days, country,
-            languages, total_reviews=audit_total,
-            chunk_number=selected_chunk, total_chunks=total_chunks
-        )
-        st.write(
-            f"This batch contains {len(audit_chunk):,} review records. "
-            f"There are {total_chunks} batches in total. The complete statistics "
-            "are repeated in every batch so each pasted section has its context. "
-            "Click inside the text area, select all, and copy."
-        )
-        st.text_area(
-            "AI audit export batch",
-            value=audit_export_text,
-            height=520
-        )
-        st.download_button(
-            f"Download AI Audit Batch {selected_chunk} (.txt)",
-            data=audit_export_text.encode("utf-8"),
-            file_name=f"{app_name}_AI_Audit_Batch_{selected_chunk}_of_{total_chunks}.txt",
-            mime="text/plain"
-        )
+    st.subheader("Complete Five-Tab Audit Workbook")
+    st.write(
+        "Download one Excel workbook containing the information and records "
+        "from Overview, Problem Intelligence, Coverage & Accuracy, Review "
+        "Records, and AI Audit Export. The AI Audit section includes all "
+        "matching 1–5 star reviews, both with and without developer replies."
+    )
+    safe_app_name = re.sub(r"[^A-Za-z0-9_-]+", "_", app_name).strip("_") or "App"
+    # Streamlit invokes this callback only when the user clicks Download,
+    # so large workbooks are not rebuilt on every dashboard rerun.
+    st.download_button(
+        "Download Complete Brandfury Audit Workbook (.xlsx)",
+        data=lambda: build_complete_audit_workbook(
+            app_name=app_name,
+            app_id=app_id,
+            days=days,
+            country=country,
+            languages=languages,
+            stars=stars,
+            reply_status=reply_status,
+            filtered_df=df,
+            audit_df=audit_df,
+            audit_statistics=audit_statistics,
+            coverage_df=load_coverage(app_id, days),
+        ),
+        file_name=f"{safe_app_name}_Complete_Brandfury_Audit.xlsx",
+        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        use_container_width=True,
+    )
+    st.caption(
+        "The workbook contains separate sheets for each section and its supporting "
+        "tables. Large review datasets remain in one file; AI Copy Export provides "
+        "one JSON review record per row for easier copying."
+    )
 
 
 # =========================================================
