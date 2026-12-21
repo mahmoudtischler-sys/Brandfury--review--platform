@@ -789,27 +789,30 @@ def build_complete_audit_workbook(
     app_name, app_id, days, country, languages, stars, reply_status,
     filtered_df, audit_df, audit_statistics, coverage_df, problem_df
 ):
-    """Build a compact audit workbook with statistics and representative evidence only.
+    """Build a compact workbook using one consistent, complete audit scope.
 
-    Full review records and review IDs stay available in the app. They are
-    deliberately excluded from this downloadable summary workbook.
+    Overview, problem intelligence, review-record summary, and AI statistics
+    all use audit_df. Sidebar star/reply filters do not narrow the workbook.
+    Full review records and review IDs remain in the app and are excluded here.
     """
     buffer = BytesIO()
     now_utc = datetime.now(timezone.utc).isoformat()
     language_label = ", ".join(languages) if languages else "All available languages"
 
-    # OVERVIEW: same filtered scope as the live Overview tab.
-    overview_total = len(filtered_df)
+    # ALL WORKBOOK SECTIONS use the same complete audit scope.
+    # Sidebar star/reply filters affect the live dashboard only, not this export.
+    audit_scope = audit_df.copy() if audit_df is not None else pd.DataFrame()
+    overview_total = len(audit_scope)
     if overview_total:
-        counts = filtered_df["score"].value_counts().reindex([1, 2, 3, 4, 5], fill_value=0)
-        reply_mask = filtered_df["reply_content"].fillna("").astype(str).str.strip().ne("")
+        counts = audit_scope["score"].value_counts().reindex([1, 2, 3, 4, 5], fill_value=0)
+        reply_mask = audit_scope["reply_content"].fillna("").astype(str).str.strip().ne("")
         with_reply = int(reply_mask.sum())
         overview_metrics = pd.DataFrame([
             {"Metric": "Total Reviews", "Value": overview_total},
-            {"Metric": "1–2 Star Reviews", "Value": int(filtered_df["score"].isin([1, 2]).sum())},
+            {"Metric": "1–2 Star Reviews", "Value": int(audit_scope["score"].isin([1, 2]).sum())},
             {"Metric": "With Reply", "Value": with_reply},
             {"Metric": "Without Reply", "Value": overview_total - with_reply},
-            {"Metric": "Average Rating", "Value": round(float(filtered_df["score"].mean()), 3)},
+            {"Metric": "Average Rating", "Value": round(float(audit_scope["score"].mean()), 3)},
         ])
         star_table = pd.DataFrame({
             "Star Rating": ["1 Star", "2 Stars", "3 Stars", "4 Stars", "5 Stars"],
@@ -862,12 +865,12 @@ def build_complete_audit_workbook(
             {"Metric": "Where to access full records", "Value": "Brandfury > Review Records"},
         ])
 
-    # PROBLEM INTELLIGENCE: reuse the classification already calculated for the tab.
-    # Only summary aggregates and a maximum of five examples per category are exported.
-    problem_data = problem_df if problem_df is not None else pd.DataFrame()
+    # PROBLEM INTELLIGENCE is recalculated from the same complete audit scope,
+    # not the sidebar-filtered dashboard dataframe.
+    problem_data = build_problem_data(audit_scope)
     text_review_count = int(
-        filtered_df["content"].fillna("").astype(str).str.strip().ne("").sum()
-    ) if not filtered_df.empty else 0
+        audit_scope["content"].fillna("").astype(str).str.strip().ne("").sum()
+    ) if not audit_scope.empty else 0
     matched_count = int(problem_data["review_id"].nunique()) if not problem_data.empty else 0
     unmatched_count = max(text_review_count - matched_count, 0)
 
@@ -988,14 +991,14 @@ def build_complete_audit_workbook(
         {"Field": "Language filter", "Value": language_label},
         {"Field": "Sidebar star filter", "Value": stars},
         {"Field": "Sidebar developer reply filter", "Value": reply_status},
-        {"Field": "Overview / Problem Intelligence scope", "Value": "Uses the sidebar star and developer-reply filters, plus date/country/language filters."},
+        {"Field": "Overview / Problem Intelligence scope", "Value": "Uses the complete audit dataset for the selected date/country/language scope; ignores sidebar star and developer-reply filters."},
         {"Field": "Coverage scope", "Value": "Latest stored collection run per country/language; independent of star/reply filters."},
-        {"Field": "AI Audit scope", "Value": "Statistics include all matching 1–5 star records, with and without developer replies; ignores sidebar star/reply filters."},
+        {"Field": "AI Audit scope", "Value": "Same complete audit dataset as Overview and Problem Intelligence: all matching 1–5 star records, with and without developer replies."},
         {"Field": "Global definition", "Value": "Global means all configured country/language combinations, not every review worldwide."},
         {"Field": "Coverage limitation", "Value": "Google Play source availability, page limits, locale coverage and stored collection history may limit completeness."},
         {"Field": "Problem classification", "Value": "Rule-based multilingual keyword matching. A review may match multiple categories; unmatched reviews are not assumed positive."},
         {"Field": "Review examples", "Value": "Up to five newest examples per problem category; review IDs and full review datasets are intentionally excluded."},
-        {"Field": "Full review records", "Value": "Remain available inside Brandfury under Review Records and AI Audit Export; not included in this summary workbook."},
+        {"Field": "Full review records", "Value": "Remain available inside Brandfury under Review Records; individual records and review IDs are not included in this summary workbook."},
     ])
 
     # Write only small summary tables and at most 50 example reviews.
