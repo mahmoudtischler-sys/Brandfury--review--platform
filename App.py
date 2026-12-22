@@ -3,6 +3,8 @@ import time
 import uuid
 import re
 import unicodedata
+import os
+import tempfile
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timedelta, timezone
 from io import BytesIO
@@ -25,7 +27,7 @@ st.set_page_config(
 
 DB_PATH = "brandfury_platform.db"
 COLLECTION_WORKERS = 4  # Fetch up to four country/language locales concurrently.
-PRIORITY_LANGUAGES = ["en", "de", "fr", "pt", "ar", "it"]
+PRIORITY_LANGUAGES = ["de", "fr", "en", "es", "it", "ar", "pt"]
 
 COUNTRIES = {
     "United States": {"code": "us", "languages": ["en"]},
@@ -35,6 +37,7 @@ COUNTRIES = {
     "Austria": {"code": "at", "languages": ["de", "en"]},
     "Switzerland": {"code": "ch", "languages": ["de", "fr", "it", "en"]},
     "France": {"code": "fr", "languages": ["fr", "en"]},
+    "Italy": {"code": "it", "languages": ["it"]},
     "Canada": {"code": "ca", "languages": ["en", "fr"]},
     "Brazil": {"code": "br", "languages": ["pt"]},
     "Portugal": {"code": "pt", "languages": ["pt"]},
@@ -278,6 +281,14 @@ def initialize_db():
         CREATE INDEX IF NOT EXISTS idx_collection_runs
         ON collection_runs(app_id, days, finished_at)
     """)
+    conn.execute("""
+        CREATE INDEX IF NOT EXISTS idx_review_locales_scope
+        ON review_locales(app_id, country, language, review_id)
+    """)
+    conn.execute("""
+        CREATE INDEX IF NOT EXISTS idx_review_locales_review
+        ON review_locales(app_id, review_id)
+    """)
 
     conn.commit()
     conn.close()
@@ -415,9 +426,38 @@ def load_coverage(app_id, days):
 # =========================================================
 
 def collect_reviews(app_id, app_name, country, language, days, max_pages):
+    """Collect a first historical window, then stop at the first known review.
+
+    Incremental stopping is enabled only after a previous run for this exact
+    app/locale/date-window reached the requested date boundary or exhausted
+    the source. Incomplete/page-limited runs continue their historical scan.
+    Existing review rows are updated safely; no database rows are deleted.
+    """
     run_id = str(uuid.uuid4())
     started = datetime.now(timezone.utc)
     start_date = started - timedelta(days=days)
+
+    conn = get_db()
+    prior = conn.execute("""
+        SELECT status FROM collection_runs
+        WHERE app_id = ? AND country = ? AND language = ? AND days = ?
+        ORDER BY finished_at DESC LIMIT 1
+    """, (app_id, country, language, days)).fetchone()
+    incremental_mode = bool(
+        prior and prior["status"] in
+        ("date_boundary_reached", "source_exhausted", "incremental_update_complete")
+    )
+    known_ids = set()
+    if incremental_mode:
+        rows = conn.execute("""
+            SELECT l.review_id
+            FROM review_locales l
+            JOIN reviews r ON r.app_id = l.app_id AND r.review_id = l.review_id
+            WHERE l.app_id = ? AND l.country = ? AND l.language = ?
+              AND r.review_date >= ?
+        """, (app_id, country, language, utc_iso(start_date))).fetchall()
+        known_ids = {str(row[0]) for row in rows}
+    conn.close()
 
     token = None
     pages_fetched = 0
@@ -425,24 +465,18 @@ def collect_reviews(app_id, app_name, country, language, days, max_pages):
     unique_ids = set()
     review_dates = []
     pending_records = []
-
     reached_start = False
     stop_reason = "unknown"
     error_message = None
+    found_existing = False
 
     try:
         while pages_fetched < max_pages:
             result, token = reviews(
-                app_id,
-                lang=language,
-                country=country,
-                sort=Sort.NEWEST,
-                count=200,
-                continuation_token=token
+                app_id, lang=language, country=country, sort=Sort.NEWEST,
+                count=200, continuation_token=token
             )
-
             pages_fetched += 1
-
             if not result:
                 stop_reason = "source_exhausted"
                 break
@@ -450,45 +484,45 @@ def collect_reviews(app_id, app_name, country, language, days, max_pages):
             for item in result:
                 review_id = str(item.get("reviewId") or "")
                 review_time = item.get("at")
-
                 if not review_id or not review_time:
                     continue
-
                 if review_time.tzinfo is None:
                     review_time = review_time.replace(tzinfo=timezone.utc)
-
                 review_time = review_time.astimezone(timezone.utc)
 
                 if review_time < start_date:
                     reached_start = True
                     continue
 
+                # Once a previously collected record is reached in newest-first
+                # order, older pages are already represented by the prior run.
+                if incremental_mode and review_id in known_ids:
+                    found_existing = True
+                    break
+
                 pending_records.append(item)
                 unique_ids.add(review_id)
                 review_dates.append(review_time)
 
-            # Batch SQLite writes every five pages (up to 1,000 reviews).
-            # This reduces transaction overhead while bounding memory use.
             if pages_fetched % 5 == 0 and pending_records:
                 observations_processed += save_reviews(
                     app_id, country, language, pending_records
                 )
                 pending_records = []
 
+            if found_existing:
+                stop_reason = "existing_review_reached"
+                break
             if reached_start:
                 stop_reason = "reached_date_cutoff"
                 break
-
             if not token:
                 stop_reason = "source_exhausted"
                 break
-
-            time.sleep(0.15)
-
+            time.sleep(0.08)
         else:
             stop_reason = "page_limit"
 
-        # Persist the final partial batch even when fewer than five pages were fetched.
         if pending_records:
             observations_processed += save_reviews(
                 app_id, country, language, pending_records
@@ -498,7 +532,6 @@ def collect_reviews(app_id, app_name, country, language, days, max_pages):
     except Exception as error:
         stop_reason = "error"
         error_message = str(error)
-        # Do not discard already-fetched reviews if a later page/API call fails.
         if pending_records:
             try:
                 observations_processed += save_reviews(
@@ -511,36 +544,28 @@ def collect_reviews(app_id, app_name, country, language, days, max_pages):
     status_map = {
         "reached_date_cutoff": "date_boundary_reached",
         "source_exhausted": "source_exhausted",
+        "existing_review_reached": "incremental_update_complete",
         "page_limit": "page_limit",
         "error": "error"
     }
     status = status_map.get(stop_reason, "unknown")
-
     oldest = min(review_dates) if review_dates else None
     newest = max(review_dates) if review_dates else None
     finished = datetime.now(timezone.utc)
-
     run_data = {
-        "run_id": run_id,
-        "app_id": app_id,
-        "app_name": app_name,
-        "country": country,
-        "language": language,
-        "days": days,
-        "started_at": utc_iso(started),
-        "finished_at": utc_iso(finished),
+        "run_id": run_id, "app_id": app_id, "app_name": app_name,
+        "country": country, "language": language, "days": days,
+        "started_at": utc_iso(started), "finished_at": utc_iso(finished),
         "pages_fetched": pages_fetched,
         "observations_processed": observations_processed,
         "unique_reviews_in_range": len(unique_ids),
         "oldest_review_date": utc_iso(oldest),
         "newest_review_date": utc_iso(newest),
-        "reached_start": reached_start,
-        "stop_reason": stop_reason,
-        "status": status,
-        "error_message": error_message
+        "reached_start": reached_start, "stop_reason": stop_reason,
+        "status": status, "error_message": error_message
     }
-
     save_collection_run(run_data)
+    run_data["incremental_mode"] = incremental_mode
     return run_data
 
 
@@ -1100,6 +1125,7 @@ def build_complete_audit_workbook(
     if not coverage.empty:
         status_labels = {
             "date_boundary_reached": "Reached requested date boundary",
+            "incremental_update_complete": "Incremental update complete; prior history reused",
             "source_exhausted": "Source ended before date boundary",
             "page_limit": "Stopped at page limit",
             "error": "Collection error",
@@ -1107,7 +1133,7 @@ def build_complete_audit_workbook(
         if "status" in coverage.columns:
             coverage["Result"] = coverage["status"].map(status_labels).fillna("Unknown")
         coverage_metrics = pd.DataFrame([
-            {"Metric": "Date Boundary Reached", "Value": int((coverage.get("status", pd.Series(dtype=str)) == "date_boundary_reached").sum())},
+            {"Metric": "Date Boundary Reached / Incremental Update Complete", "Value": int(coverage.get("status", pd.Series(dtype=str)).isin(["date_boundary_reached", "incremental_update_complete"]).sum())},
             {"Metric": "Page Limit Reached", "Value": int((coverage.get("status", pd.Series(dtype=str)) == "page_limit").sum())},
             {"Metric": "Source Exhausted", "Value": int((coverage.get("status", pd.Series(dtype=str)) == "source_exhausted").sum())},
             {"Metric": "Collection Errors", "Value": int((coverage.get("status", pd.Series(dtype=str)) == "error").sum())},
@@ -1334,6 +1360,7 @@ def build_branded_audit_pdf(app_name, app_id, days, country, languages,
             lang = str(row.get('language','')).upper()
             status = row.get('status','unknown')
             status_text = {'date_boundary_reached':'Reached requested date boundary',
+                           'incremental_update_complete':'Incremental update complete; prior history reused',
                            'page_limit':'No – collection cap reached',
                            'source_exhausted':'Source ended before date boundary',
                            'error':'Collection error'}.get(status, str(status))
@@ -1632,6 +1659,11 @@ if st.sidebar.button("Collect Reviews", use_container_width=True):
         if not targets:
             st.sidebar.warning("Select at least one language.")
         else:
+            st.sidebar.info(
+                f"This selection covers {len(targets)} country/language locales. "
+                "The first run builds the requested history; later runs reuse "
+                "stored history and fetch only newer reviews after a successful baseline."
+            )
             results = []
             st.header("Collection Progress")
             st.caption(
@@ -1701,6 +1733,40 @@ if st.sidebar.button("Collect Reviews", use_container_width=True):
             )
             st.rerun()
 
+# A database backup is an internal recovery file and contains original review
+# records, including reviewer metadata. Keep it private and never send it to clients.
+if st.sidebar.button("Prepare Private Database Backup", use_container_width=True):
+    backup_path = None
+    try:
+        source_conn = get_db()
+        fd, backup_path = tempfile.mkstemp(prefix="brandfury_backup_", suffix=".db")
+        os.close(fd)
+        target_conn = sqlite3.connect(backup_path)
+        source_conn.backup(target_conn)
+        target_conn.close()
+        source_conn.close()
+        with open(backup_path, "rb") as backup_file:
+            st.session_state["brandfury_db_backup"] = backup_file.read()
+        st.session_state["brandfury_db_backup_name"] = (
+            "Brandfury_Private_Database_Backup_" +
+            datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S") + ".db"
+        )
+        st.sidebar.success("Private database backup prepared.")
+    except Exception as error:
+        st.sidebar.error(f"Database backup failed: {type(error).__name__}: {error}")
+    finally:
+        if backup_path and os.path.exists(backup_path):
+            os.remove(backup_path)
+
+if st.session_state.get("brandfury_db_backup"):
+    st.sidebar.download_button(
+        "Download Private Database Backup",
+        data=st.session_state["brandfury_db_backup"],
+        file_name=st.session_state.get("brandfury_db_backup_name", "Brandfury_Private_Backup.db"),
+        mime="application/x-sqlite3",
+        use_container_width=True,
+        key="download_private_db_backup"
+    )
 
 # =========================================================
 # LOAD DATA AND DASHBOARD
@@ -2004,7 +2070,9 @@ with tab_coverage:
         )
     else:
         date_reached = int(
-            (coverage["status"] == "date_boundary_reached").sum()
+            coverage["status"].isin([
+                "date_boundary_reached", "incremental_update_complete"
+            ]).sum()
         )
         page_limited = int(
             (coverage["status"] == "page_limit").sum()
@@ -2026,7 +2094,8 @@ with tab_coverage:
             "date_boundary_reached": "Reached requested date boundary",
             "source_exhausted": "Source ended before date boundary",
             "page_limit": "Stopped at page limit",
-            "error": "Collection error"
+            "error": "Collection error",
+            "incremental_update_complete": "Incremental update complete (existing history reused)"
         }
 
         coverage_display = coverage.copy()
@@ -2152,9 +2221,14 @@ with tab_reviews:
 
 with tab_ai_audit:
     st.header("Generate Client Audit")
-    st.caption("Generate the finished Brandfury PDF using the approved 11-section audit structure.")
+    st.caption("Prepare the report once, then download the already-generated PDF. Downloading will not rerun collection or rebuild the report.")
     audit_coverage = load_coverage(app_id, days)
-    pilot_fee = st.text_input("Proposed pilot fee", value="USD 2,000")
+    if not audit_coverage.empty:
+        if country != "Global":
+            audit_coverage = audit_coverage[audit_coverage["country"] == COUNTRIES[country]["code"]]
+        if languages:
+            audit_coverage = audit_coverage[audit_coverage["language"].isin(languages)]
+    pilot_fee = st.text_input("Proposed pilot fee", value="USD 2,000", key="audit_pilot_fee")
 
     total_for_pdf = len(audit_df)
     if total_for_pdf == 0:
@@ -2166,27 +2240,56 @@ with tab_ai_audit:
         b.metric("Without public reply", f"{int((~reply_mask_pdf).sum()):,}")
         c.metric("Negative reviews (1–3 stars)", f"{int(audit_df['score'].isin([1,2,3]).sum()):,}")
         d.metric("Locales with coverage records", f"{len(audit_coverage):,}")
+        st.info("The PDF uses all matching 1–5 star reviews. Reviewer names, review IDs and raw identifying fields are excluded from the client report.")
 
-        st.info("The PDF uses the full selected audit dataset (all 1–5 star reviews), not the dashboard's star-rating or reply-status filters. Individual reviewer names, review IDs and full raw review records are excluded from the client report.")
-        safe_app_name = re.sub(r"[^A-Za-z0-9_-]+", "_", app_name).strip("_") or "App"
-        st.download_button(
-            "Download Finished Brandfury Audit (PDF)",
-            data=lambda: build_branded_audit_pdf(
-                app_name=app_name,
-                app_id=app_id,
-                days=days,
-                country=country,
-                languages=languages,
-                audit_df=audit_df,
-                coverage_df=audit_coverage,
-                problem_data=build_problem_data(audit_df),
-                pilot_fee=pilot_fee.strip() or "To be agreed",
-            ),
-            file_name=f"{safe_app_name}_Brandfury_Opportunity_Audit.pdf",
-            mime="application/pdf",
-            use_container_width=True,
-        )
-        st.caption("The report contains the 11 approved sections, coverage disclosures, anonymized examples and Brandfury's standard service and pilot sections. Review counts and examples are generated from the selected app's collected data.")
+        newest_review = ""
+        if "review_date" in audit_df.columns and not audit_df.empty:
+            newest_review = str(audit_df["review_date"].max())
+        pdf_signature = "|".join([
+            app_id, str(days), country, ",".join(sorted(languages)),
+            pilot_fee.strip(), str(total_for_pdf), newest_review
+        ])
+        prepared_signature = st.session_state.get("prepared_pdf_signature")
+        prepared_pdf = st.session_state.get("prepared_pdf")
+
+        if prepared_signature != pdf_signature:
+            st.caption("The current filters or report settings differ from the last prepared PDF. Prepare a fresh report before downloading.")
+            prepared_pdf = None
+
+        if st.button("Prepare Audit PDF", type="primary", use_container_width=True, key="prepare_audit_pdf"):
+            try:
+                with st.spinner("Preparing the client PDF from stored review data…"):
+                    pdf_bytes = build_branded_audit_pdf(
+                        app_name=app_name, app_id=app_id, days=days,
+                        country=country, languages=languages,
+                        audit_df=audit_df, coverage_df=audit_coverage,
+                        problem_data=build_problem_data(audit_df),
+                        pilot_fee=pilot_fee.strip() or "To be agreed"
+                    )
+                st.session_state["prepared_pdf"] = pdf_bytes
+                st.session_state["prepared_pdf_signature"] = pdf_signature
+                st.session_state["prepared_pdf_name"] = (
+                    re.sub(r"[^A-Za-z0-9_-]+", "_", app_name).strip("_") or "App"
+                ) + "_Brandfury_Opportunity_Audit.pdf"
+                st.success(f"PDF prepared successfully ({len(pdf_bytes):,} bytes). You can now download it below.")
+                prepared_pdf = pdf_bytes
+            except Exception as error:
+                st.error(f"PDF preparation failed: {type(error).__name__}: {error}")
+                st.session_state.pop("prepared_pdf", None)
+                st.session_state.pop("prepared_pdf_signature", None)
+                prepared_pdf = None
+
+        if (prepared_pdf is not None and
+                st.session_state.get("prepared_pdf_signature") == pdf_signature):
+            st.download_button(
+                "Download Prepared Brandfury Audit (PDF)",
+                data=prepared_pdf,
+                file_name=st.session_state.get("prepared_pdf_name", "Brandfury_Audit.pdf"),
+                mime="application/pdf",
+                use_container_width=True,
+                key="download_prepared_audit_pdf"
+            )
+            st.caption("This download serves the prepared PDF bytes. It does not run collection, analysis or PDF generation again.")
 
 
 # =========================================================
