@@ -65,7 +65,7 @@ LANGUAGE_SOURCE_MARKETS = {
 AUDIT_DAYS = 60
 MAX_PAGES_PER_LOCALE = 50
 PAGE_SIZE = 100
-APP_VERSION = "1.2.2"
+APP_VERSION = "1.2.3"
 BRAND_EMAIL = "Brandfury.agency@outlook.com"
 BRAND_WEBSITE = "https://brandfurysolutions.blogspot.com/"
 BRAND_WHATSAPP = "https://wa.me/351928305852"
@@ -825,7 +825,44 @@ def make_word_report(meta, df, locale_results, analysis):
     else:
         doc.add_paragraph('No recurring themes were identified by the current keyword-based classification.')
 
-    doc.add_heading('6. Review examples', level=1)
+    # Visual analysis: charts are embedded as crisp images; all supporting
+    # figures and tables remain editable in Word.
+    doc.add_heading('6. Visual performance dashboard', level=1)
+    doc.add_paragraph('The charts below provide a visual summary of the collected review sample. The underlying figures are also available in the editable tables and Excel export.')
+    chart_specs = []
+    if not ratings.empty:
+        chart_specs.append((ratings.rename(columns={'rating': 'Star rating', 'reviews': 'Reviews'}), 'Star rating', 'Reviews', 'Rating distribution', 'bar'))
+    if not sentiments.empty:
+        chart_specs.append((sentiments.rename(columns={'sentiment': 'Sentiment', 'reviews': 'Reviews'}), 'Sentiment', 'Reviews', 'Sentiment breakdown', 'pie'))
+    if not market_df.empty:
+        market_chart = market_df.copy()
+        market_chart['market_language'] = market_chart['country'].astype(str).str.upper() + ' / ' + market_chart['language'].astype(str).str.lower()
+        chart_specs.append((market_chart.rename(columns={'reviews': 'Reviews'}), 'market_language', 'Reviews', 'Review volume by source market', 'bar'))
+    if not themes.empty:
+        theme_chart = themes.head(7).copy().rename(columns={'theme': 'Theme', 'reviews': 'Mentions'})
+        chart_specs.append((theme_chart, 'Theme', 'Mentions', 'Most frequent review themes', 'bar'))
+    if chart_specs:
+        for chart_index, (chart_df, x_col, y_col, chart_title, chart_kind) in enumerate(chart_specs):
+            if chart_index in (2,):
+                doc.add_page_break()
+            chart_image = make_chart_bytes(chart_df, x_col, y_col, chart_title,
+                                           xlabel=x_col.replace('_', ' ').title(),
+                                           ylabel=y_col, kind=chart_kind)
+            para = doc.add_paragraph()
+            para.alignment = WD_ALIGN_PARAGRAPH.CENTER
+            para.add_run().add_picture(chart_image, width=Inches(6.15))
+    reply_chart = pd.DataFrame({
+        'Response status': ['With recorded reply', 'No recorded reply'],
+        'Reviews': [int(summary.get('responded', 0)), int(summary.get('unanswered', 0))],
+    })
+    reply_image = make_chart_bytes(reply_chart, 'Response status', 'Reviews',
+                                   'Developer reply coverage', ylabel='Collected reviews', kind='bar')
+    para = doc.add_paragraph()
+    para.alignment = WD_ALIGN_PARAGRAPH.CENTER
+    para.add_run().add_picture(reply_image, width=Inches(6.15))
+    doc.add_paragraph('Interpretation: reply coverage refers only to recorded public developer replies in the collected Google Play sample; it does not measure support delivered through other channels.')
+
+    doc.add_heading('7. Review examples', level=1)
     doc.add_paragraph('The examples below retain the full review text and are editable. Reviewer display names are omitted from this client report.')
     examples = df.copy()
     if not examples.empty:
@@ -853,10 +890,10 @@ def make_word_report(meta, df, locale_results, analysis):
                 label = p.add_run('Developer reply: '); label.bold = True
                 p.add_run('No recorded reply')
 
-    doc.add_heading('7. Developer response analysis', level=1)
+    doc.add_heading('8. Developer response analysis', level=1)
     doc.add_paragraph(f"{int(summary.get('responded', 0)):,} of {total:,} collected reviews have a recorded developer reply ({summary.get('responded_pct', 0):.1f}%). {int(summary.get('unanswered', 0)):,} have no recorded reply in the collected data.")
 
-    doc.add_heading('8. Collection methodology and coverage', level=1)
+    doc.add_heading('9. Collection methodology and coverage', level=1)
     locale_rows = []
     for item in locale_results:
         locale_rows.append([str(item.get('country', '')).upper(), str(item.get('language', '')).lower(),
@@ -865,7 +902,39 @@ def make_word_report(meta, df, locale_results, analysis):
         add_table(['Source market', 'Language', 'Reviews', 'Pages requested'], locale_rows)
     doc.add_paragraph('Methodology: newest-first Google Play review retrieval, rolling 60-day cutoff, up to 50 pages per language stream, and deduplication by review ID. Results represent selected source-market samples and are not worldwide language totals. Google Play availability, pagination, throttling and locale behavior may affect completeness. Sentiment and theme labels are analytical indicators and should be validated against the underlying review text.')
 
-    doc.add_heading('9. Contact Brandfury', level=1)
+    doc.add_heading('10. Brandfury opportunities and proposed support', level=1)
+    negative_count = int(summary.get('one_two', 0))
+    negative_share = (negative_count / total * 100) if total else 0
+    reply_pct = float(summary.get('responded_pct', 0) or 0)
+    doc.add_paragraph(
+        f'The collected sample points to a clear customer-experience opportunity: {negative_count:,} reviews '
+        f'({negative_share:.1f}%) are rated 1–2 stars, while {int(summary.get("unanswered", 0)):,} reviews '
+        f'have no recorded public developer reply in this dataset. This is an opportunity to improve review '
+        f'engagement and feedback intelligence; it is not, by itself, proof that customers received no support elsewhere.'
+    )
+    opportunity_rows = [
+        ['Opportunity', 'What the audit indicates', 'How Brandfury can support'],
+        ['Multilingual review engagement', f'Reviews were collected across {len(market_df)} designated source-market/language streams.', 'Monitor and triage reviews in English, Spanish, German, Arabic, Portuguese and French; prepare consistent, locally appropriate response drafts.'],
+        ['Unanswered review management', f'{int(summary.get("unanswered", 0)):,} reviews have no recorded public developer reply in the collected sample.', 'Prioritise unanswered 1–2 star reviews, prepare empathetic responses, route account-specific cases to approved support channels, and track response coverage.'],
+        ['Product feedback intelligence', f'The most frequently detected themes include: {", ".join(themes.head(3)["theme"].astype(str).tolist()) if not themes.empty else "themes requiring further review"}.', 'Cluster recurring complaints, separate bugs from usability feedback and feature requests, and deliver evidence-based trend reports to product and community teams.'],
+        ['Early issue escalation', 'Reviewers mention issues such as access, downloads, performance, gameplay experience and perceived fairness.', 'Flag emerging spikes, capture representative examples and escalate reproducible or high-impact reports to KONAMI’s designated technical and product contacts.'],
+        ['Ongoing reputation measurement', 'The audit provides a 60-day baseline across the selected source markets.', 'Provide recurring scorecards tracking review volume, rating mix, themes, response coverage and changes after product updates.'],
+    ]
+    add_table(opportunity_rows[0], opportunity_rows[1:])
+    doc.add_heading('Recommended starting engagement', level=2)
+    doc.add_paragraph('A practical first step would be a 30-day review engagement pilot: establish response guidelines and escalation rules, triage the highest-priority unanswered reviews, deliver multilingual response drafts for the client team to approve, and provide a weekly insight summary. Scope, service levels, access permissions and response approval remain subject to agreement with KONAMI.')
+    doc.add_heading('Potential Brandfury deliverables', level=2)
+    for item in [
+        'Daily or agreed-frequency monitoring of Google Play reviews across the selected languages.',
+        'Priority queues for 1–2 star reviews, urgent access issues and recurring complaints.',
+        'Human-reviewed, multilingual response drafts aligned with the client’s tone and support policies.',
+        'Issue tagging, trend analysis and escalation summaries for product and customer-support teams.',
+        'Weekly and monthly reporting on sentiment, themes, rating movement and public reply coverage.',
+    ]:
+        doc.add_paragraph(item, style='List Bullet')
+    doc.add_paragraph('Brandfury provides review operations, customer-experience analysis and feedback coordination. It cannot independently resolve game bugs, server capacity, account restrictions, matchmaking, payment decisions or other product issues; those require investigation and action by KONAMI’s authorised teams.')
+
+    doc.add_heading('11. Contact Brandfury', level=1)
     doc.add_paragraph(f'Email: {BRAND_EMAIL}')
     doc.add_paragraph('WhatsApp: +351 928 305 852')
     doc.add_paragraph('Website: brandfurysolutions.blogspot.com')
