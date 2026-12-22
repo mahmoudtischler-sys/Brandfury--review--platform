@@ -1,76 +1,53 @@
 # Brandfury Review Intelligence
 
-A temporary, session-based Google Play review audit generator. It collects reviews for the latest 60 days, analyses the results, and exports PDF, Excel, and CSV reports.
+## Language-first Google Play audit
 
-## Fixed rules
+This build collects one Google Play source-market stream per selected language:
 
-- Rolling 60-day audit window.
-- Exactly six supported languages: English (`en`), Spanish (`es`), German (`de`), Arabic (`ar`), Portuguese (`pt`), and French (`fr`).
-- Maximum 50 review-page requests per country/language locale.
+| Language | Code | Source market |
+|---|---|---|
+| English | `en` | United States (`us`) |
+| Spanish | `es` | Spain (`es`) |
+| German | `de` | Germany (`de`) |
+| Arabic | `ar` | Egypt (`eg`) |
+| Portuguese | `pt` | Portugal (`pt`) |
+| French | `fr` | France (`fr`) |
+
+**Important methodology note:** Google Play review retrieval is market-dependent. These are samples from the designated source markets, not a worldwide census of everyone writing in each language. Reports label source markets explicitly and aggregate the principal comparison by language. Do not describe the results as global language totals.
+
+## Fixed collection limits
+
+- Rolling 60-day window.
 - Newest-first collection.
-- No permanent database or audit archive.
-
-## Files
-
-- `app.py` — complete Streamlit application.
-- `requirements.txt` — Python dependencies.
+- Maximum 50 review pages per selected language stream (up to 100 reviews requested per page).
+- Only the six supported languages above.
+- Duplicate review IDs are removed across streams.
+- A failed or incomplete stream does not discard successful streams.
 
 ## Run locally
 
-Python 3.10–3.12 is recommended.
+1. Install Python 3.10 or newer.
+2. Install dependencies:
 
-```bash
-python -m venv .venv
-# Windows:
-.venv\Scripts\activate
-# macOS/Linux:
-source .venv/bin/activate
+   ```bash
+   pip install -r requirements.txt
+   ```
 
-pip install -r requirements.txt
-streamlit run app.py
-```
+3. Start Streamlit:
 
-Open the local URL printed by Streamlit.
+   ```bash
+   streamlit run app.py
+   ```
 
-## Deploy to Streamlit Community Cloud
+4. Enter the Google Play package ID, select languages, and start the audit.
 
-1. Create a new GitHub repository.
-2. Upload `app.py`, `requirements.txt`, and this `README.md`.
-3. Visit https://share.streamlit.io/ and connect the repository.
-4. Select the repository, branch, and `app.py` as the main file.
-5. Deploy.
+## Outputs and session behavior
 
-No secrets or external API credentials are required for the Google Play collection workflow.
+- Executive overview, language performance, ratings, sentiment, negative feedback, themes, developer responses, and collection status.
+- PDF, Excel, and CSV exports.
+- Data and generated exports are held in Streamlit session memory only. Download the files before refreshing or closing the session.
+- Collection uses synchronous requests. The app shows per-language progress, but the page remains occupied while collection runs. Google Play throttling or availability can affect duration and completeness.
 
-## Run an audit
+## Validation
 
-1. Enter the Google Play package ID (for example, `com.example.app`).
-2. Enter comma-separated two-letter country codes (for example, `us,de,fr`).
-3. Select one or more of the six supported languages.
-4. Select **Start audit**.
-5. Wait for each locale's actual collection status to complete.
-6. Use the left navigation to inspect the audit.
-7. Open Export centre, generate the PDF, and download PDF, Excel, and CSV.
-
-## Important limitations and accuracy notes
-
-- Data is held in Streamlit session state only. Refreshing, closing the browser session, or a server restart can clear it. Download your files before leaving.
-- Collection is synchronous within the Streamlit session. Progress is displayed as locale/page work completes, but the browser may not accept other interactions until the collection run finishes. The app intentionally uses conservative sequential locale collection to reduce throttling and duplicate work.
-- Each page request asks Google Play for up to 100 reviews; the application makes no more than 50 page requests per locale. Actual returned page sizes and continuation behaviour are controlled by Google Play and `google-play-scraper`.
-- Google Play may throttle requests, return incomplete locale data, or change its response behaviour. The app reports failed, partial, and page-limit outcomes rather than claiming complete coverage.
-- Sentiment is primarily based on star rating (1–2 negative, 3 neutral, 4–5 positive). Theme classification is keyword-assisted and is not an AI model or verified root-cause analysis.
-- Arabic text support in PDF output depends on the installed Unicode font and shaping packages. The application uses DejaVu Sans where available and applies Arabic shaping when the optional packages are available. Review the generated PDF before client delivery.
-- A review page limit is a request cap, not a guarantee that exactly 5,000 reviews exist or can be retrieved for every locale.
-
-## Testing checklist
-
-Before client use, test with a small public package ID and one country/language first:
-- Confirm the package ID and locale are valid.
-- Confirm dates are within the rolling 60-day cutoff.
-- Confirm navigation does not start collection again.
-- Confirm partial market results remain available after another locale fails.
-- Generate and open the PDF, especially Arabic and accented-language text.
-- Download and open Excel and CSV.
-- Test on the deployed Streamlit Community Cloud instance, not only locally.
-
-This project has not been executed against live Google Play data in the generation environment. Perform the above validation before using reports commercially.
+The Python file has been syntax-compiled. A live Google Play collection and hosted Streamlit deployment have not been verified as part of this build.
