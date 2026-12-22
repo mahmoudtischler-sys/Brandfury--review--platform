@@ -1769,34 +1769,29 @@ if st.session_state.get("brandfury_db_backup"):
     )
 
 # =========================================================
-# LOAD DATA AND DASHBOARD
+# LAZY-LOADED DASHBOARD SECTIONS
+# Only the selected section runs its queries and calculations.
 # =========================================================
 
 st.title("Review Intelligence")
 st.caption(f"{app_name} | {app_id}")
 
-df = load_data(
-    app_id, days, country, languages, stars, reply_status
-)
-
-# AI Audit data deliberately ignores the sidebar star and reply-status filters.
-audit_df = load_audit_data(app_id, days, country, languages)
-audit_statistics = calculate_audit_statistics(audit_df)
-
-tab_overview, tab_problems, tab_coverage, tab_reviews, tab_ai_audit = st.tabs([
+section_names = [
     "Overview",
     "Problem Intelligence",
     "Coverage & Accuracy",
     "Review Records",
     "AI Audit Export"
-])
+]
+active_section = st.radio(
+    "Dashboard section",
+    section_names,
+    horizontal=True,
+    key="active_dashboard_section"
+)
 
-
-# =========================================================
-# OVERVIEW TAB
-# =========================================================
-
-with tab_overview:
+if active_section == "Overview":
+    audit_df = load_audit_data(app_id, days, country, languages)
     # Audit KPIs and charts always use the complete date/country/language scope.
     # Star and reply filters are reserved for Review Records exploration.
     if audit_df.empty:
@@ -1859,12 +1854,11 @@ with tab_overview:
             st.error("Reply status totals do not match total reviews.")
 
 
-# =========================================================
-# PROBLEM INTELLIGENCE TAB
-# =========================================================
+    # =========================================================
 
-problem_df = pd.DataFrame()
-with tab_problems:
+elif active_section == "Problem Intelligence":
+    audit_df = load_audit_data(app_id, days, country, languages)
+    problem_df = pd.DataFrame()
     st.header("User Problem Intelligence")
     st.caption(
         "Problem Intelligence uses the complete selected audit scope, regardless of Review Records filters. "
@@ -2049,11 +2043,9 @@ with tab_problems:
 
 
 
-# =========================================================
-# COVERAGE & ACCURACY TAB
-# =========================================================
+    # =========================================================
 
-with tab_coverage:
+elif active_section == "Coverage & Accuracy":
     st.header("Coverage & Accuracy Check")
     coverage = load_coverage(app_id, days)
     # Coverage must describe the same selected audit scope as the review data.
@@ -2140,11 +2132,11 @@ with tab_coverage:
             )
 
 
-# =========================================================
-# REVIEW RECORDS TAB
-# =========================================================
+    # =========================================================
 
-with tab_reviews:
+elif active_section == "Review Records":
+    df = load_data(app_id, days, country, languages, stars, reply_status)
+    audit_df = load_audit_data(app_id, days, country, languages)
     st.header("Review Records")
     st.caption(
         "These filters narrow only the individual records shown here. "
@@ -2215,11 +2207,10 @@ with tab_reviews:
             )
 
 
-# =========================================================
-# AI AUDIT EXPORT TAB
-# =========================================================
+    # =========================================================
 
-with tab_ai_audit:
+elif active_section == "AI Audit Export":
+    audit_df = load_audit_data(app_id, days, country, languages)
     st.header("Generate Client Audit")
     st.caption("Prepare the report once, then download the already-generated PDF. Downloading will not rerun collection or rebuild the report.")
     audit_coverage = load_coverage(app_id, days)
@@ -2290,7 +2281,6 @@ with tab_ai_audit:
                 key="download_prepared_audit_pdf"
             )
             st.caption("This download serves the prepared PDF bytes. It does not run collection, analysis or PDF generation again.")
-
 
 # =========================================================
 # FOOTER
