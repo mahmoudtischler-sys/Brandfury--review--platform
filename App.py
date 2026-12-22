@@ -25,6 +25,7 @@ st.set_page_config(
 
 DB_PATH = "brandfury_platform.db"
 COLLECTION_WORKERS = 4  # Fetch up to four country/language locales concurrently.
+PRIORITY_LANGUAGES = ["en", "de", "fr", "pt", "ar", "it"]
 
 COUNTRIES = {
     "United States": {"code": "us", "languages": ["en"]},
@@ -423,6 +424,7 @@ def collect_reviews(app_id, app_name, country, language, days, max_pages):
     observations_processed = 0
     unique_ids = set()
     review_dates = []
+    pending_records = []
 
     reached_start = False
     stop_reason = "unknown"
@@ -445,8 +447,6 @@ def collect_reviews(app_id, app_name, country, language, days, max_pages):
                 stop_reason = "source_exhausted"
                 break
 
-            valid_records = []
-
             for item in result:
                 review_id = str(item.get("reviewId") or "")
                 review_time = item.get("at")
@@ -455,9 +455,7 @@ def collect_reviews(app_id, app_name, country, language, days, max_pages):
                     continue
 
                 if review_time.tzinfo is None:
-                    review_time = review_time.replace(
-                        tzinfo=timezone.utc
-                    )
+                    review_time = review_time.replace(tzinfo=timezone.utc)
 
                 review_time = review_time.astimezone(timezone.utc)
 
@@ -465,14 +463,17 @@ def collect_reviews(app_id, app_name, country, language, days, max_pages):
                     reached_start = True
                     continue
 
-                valid_records.append(item)
+                pending_records.append(item)
                 unique_ids.add(review_id)
                 review_dates.append(review_time)
 
-            if valid_records:
+            # Batch SQLite writes every five pages (up to 1,000 reviews).
+            # This reduces transaction overhead while bounding memory use.
+            if pages_fetched % 5 == 0 and pending_records:
                 observations_processed += save_reviews(
-                    app_id, country, language, valid_records
+                    app_id, country, language, pending_records
                 )
+                pending_records = []
 
             if reached_start:
                 stop_reason = "reached_date_cutoff"
@@ -487,9 +488,25 @@ def collect_reviews(app_id, app_name, country, language, days, max_pages):
         else:
             stop_reason = "page_limit"
 
+        # Persist the final partial batch even when fewer than five pages were fetched.
+        if pending_records:
+            observations_processed += save_reviews(
+                app_id, country, language, pending_records
+            )
+            pending_records = []
+
     except Exception as error:
         stop_reason = "error"
         error_message = str(error)
+        # Do not discard already-fetched reviews if a later page/API call fails.
+        if pending_records:
+            try:
+                observations_processed += save_reviews(
+                    app_id, country, language, pending_records
+                )
+                pending_records = []
+            except Exception as save_error:
+                error_message += f" | Pending batch save failed: {save_error}"
 
     status_map = {
         "reached_date_cutoff": "date_boundary_reached",
@@ -1074,7 +1091,7 @@ def build_complete_audit_workbook(
 
     # Update example count now that privacy screening and the overall cap are applied.
     if not problem_overview.empty:
-        mask = problem_overview["Metric"].astype(str).str.startswith("Example reviews included")
+        mask = problem_overview["Metric"].astype(str).str.startswith("Anonymized examples included")
         if mask.any():
             problem_overview.loc[mask, "Value"] = len(problem_examples)
 
@@ -1154,6 +1171,359 @@ def build_complete_audit_workbook(
 
 
 # =========================================================
+# BRANDFURY CLIENT AUDIT PDF
+# =========================================================
+
+from reportlab.lib import colors
+from reportlab.lib.enums import TA_LEFT, TA_CENTER, TA_RIGHT
+from reportlab.lib.pagesizes import A4
+from reportlab.lib.styles import getSampleStyleSheet, ParagraphStyle
+from reportlab.lib.units import mm
+from reportlab.platypus import (
+    SimpleDocTemplate, Paragraph, Spacer, Table, TableStyle, PageBreak,
+    KeepTogether, HRFlowable
+)
+from reportlab.graphics.shapes import Drawing, String
+from reportlab.graphics.charts.barcharts import HorizontalBarChart
+
+BRAND_NAVY = colors.HexColor('#11182F')
+BRAND_ORANGE = colors.HexColor('#F45B0B')
+BRAND_GREY = colors.HexColor('#F1F3F7')
+BRAND_TEXT = colors.HexColor('#202536')
+
+
+def _pdf_safe(value):
+    value = str(value if value is not None else '')
+    return (value.replace('&', '&amp;').replace('<', '&lt;')
+            .replace('>', '&gt;').replace('\n', '<br/>'))
+
+
+def _pdf_date(value):
+    try:
+        dt = pd.to_datetime(value, utc=True, errors='coerce')
+        return dt.strftime('%b %d, %Y') if pd.notna(dt) else 'Not available'
+    except Exception:
+        return 'Not available'
+
+
+def _pdf_table(rows, widths, header=True, font_size=8, repeat=1):
+    converted = []
+    for ri, row in enumerate(rows):
+        converted.append([
+            Paragraph(_pdf_safe(cell), ParagraphStyle(
+                f'cell_{ri}', fontName='Helvetica-Bold' if header and ri == 0 else 'Helvetica',
+                fontSize=font_size, leading=font_size + 2,
+                textColor=colors.white if header and ri == 0 else BRAND_TEXT
+            )) for cell in row
+        ])
+    table = Table(converted, colWidths=widths, repeatRows=repeat if header else 0, hAlign='LEFT')
+    commands = [
+        ('VALIGN', (0, 0), (-1, -1), 'TOP'),
+        ('LEFTPADDING', (0, 0), (-1, -1), 6),
+        ('RIGHTPADDING', (0, 0), (-1, -1), 6),
+        ('TOPPADDING', (0, 0), (-1, -1), 5),
+        ('BOTTOMPADDING', (0, 0), (-1, -1), 5),
+        ('GRID', (0, 0), (-1, -1), 0.25, colors.HexColor('#D8DCE5')),
+    ]
+    if header:
+        commands.append(('BACKGROUND', (0, 0), (-1, 0), BRAND_NAVY))
+        for r in range(1, len(rows)):
+            if r % 2 == 0:
+                commands.append(('BACKGROUND', (0, r), (-1, r), BRAND_GREY))
+    table.setStyle(TableStyle(commands))
+    return table
+
+
+def _pdf_section(title, styles):
+    return [Paragraph(_pdf_safe(title), styles['section']),
+            HRFlowable(width='100%', thickness=1.1, color=BRAND_ORANGE), Spacer(1, 5)]
+
+
+def _pdf_bar_chart(labels, values, width=165*mm, height=None):
+    if not labels:
+        return Paragraph('No category matches were identified in the collected sample.', getSampleStyleSheet()['BodyText'])
+    height = max(45*mm, min(100*mm, len(labels) * 8*mm + 15*mm)) if height is None else height
+    drawing = Drawing(width, height)
+    chart = HorizontalBarChart()
+    chart.x = 48*mm
+    chart.y = 5*mm
+    chart.width = width - 58*mm
+    chart.height = height - 12*mm
+    chart.data = [list(values)]
+    chart.categoryAxis.categoryNames = labels
+    chart.categoryAxis.labels.fontName = 'Helvetica'
+    chart.categoryAxis.labels.fontSize = 7
+    chart.categoryAxis.labels.dx = -2
+    chart.valueAxis.labels.fontName = 'Helvetica'
+    chart.valueAxis.labels.fontSize = 7
+    chart.valueAxis.valueMin = 0
+    chart.valueAxis.valueMax = max(max(values), 1) * 1.18
+    chart.valueAxis.valueStep = max(1, int(max(values) / 4) or 1)
+    chart.bars[0].fillColor = BRAND_NAVY
+    chart.bars[0].strokeColor = BRAND_NAVY
+    chart.barWidth = 5
+    chart.groupSpacing = 4
+    drawing.add(chart)
+    return drawing
+
+
+def build_branded_audit_pdf(app_name, app_id, days, country, languages,
+                            audit_df, coverage_df, problem_data, pilot_fee='USD 2,000'):
+    """Create the client-facing Brandfury audit in the approved 11-section format."""
+    buffer = BytesIO()
+    doc = SimpleDocTemplate(buffer, pagesize=A4, rightMargin=18*mm, leftMargin=18*mm,
+                            topMargin=22*mm, bottomMargin=18*mm,
+                            title=f'{app_name} – Brandfury App Reviews & Customer Experience Opportunity Audit',
+                            author='Brandfury')
+    styles = getSampleStyleSheet()
+    styles.add(ParagraphStyle(name='brandTitle', parent=styles['Title'], fontName='Helvetica-Bold',
+                              fontSize=23, leading=27, textColor=BRAND_NAVY, alignment=TA_LEFT, spaceAfter=3))
+    styles.add(ParagraphStyle(name='brandSubtitle', parent=styles['Heading2'], fontName='Helvetica-Bold',
+                              fontSize=15, leading=18, textColor=BRAND_ORANGE, spaceAfter=8))
+    styles.add(ParagraphStyle(name='section', parent=styles['Heading2'], fontName='Helvetica-Bold',
+                              fontSize=14, leading=17, textColor=BRAND_NAVY, spaceBefore=7, spaceAfter=4))
+    styles.add(ParagraphStyle(name='bodySmall', parent=styles['BodyText'], fontName='Helvetica',
+                              fontSize=8.5, leading=12, textColor=BRAND_TEXT, spaceAfter=5))
+    styles.add(ParagraphStyle(name='smallGrey', parent=styles['BodyText'], fontSize=7.5, leading=10,
+                              textColor=colors.HexColor('#687083'), spaceAfter=4))
+    styles.add(ParagraphStyle(name='callout', parent=styles['BodyText'], fontSize=8, leading=11,
+                              textColor=BRAND_TEXT, backColor=BRAND_GREY, borderColor=BRAND_ORANGE,
+                              borderWidth=1, borderPadding=7, spaceBefore=5, spaceAfter=7))
+    styles.add(ParagraphStyle(name='metric', parent=styles['BodyText'], fontName='Helvetica-Bold',
+                              fontSize=17, leading=19, textColor=BRAND_NAVY, alignment=TA_CENTER))
+    styles.add(ParagraphStyle(name='metricLabel', parent=styles['BodyText'], fontSize=7,
+                              leading=9, textColor=colors.HexColor('#626A7A'), alignment=TA_CENTER))
+
+    audit = audit_df.copy() if audit_df is not None else pd.DataFrame()
+    coverage_df = coverage_df.copy() if coverage_df is not None else pd.DataFrame()
+    if not coverage_df.empty:
+        if country != 'Global':
+            coverage_df = coverage_df[coverage_df['country'].eq(COUNTRIES[country]['code'])]
+        if languages:
+            coverage_df = coverage_df[coverage_df['language'].isin(languages)]
+    total = len(audit)
+    has_reply = audit['reply_content'].fillna('').astype(str).str.strip().ne('') if total else pd.Series(dtype=bool)
+    replied = int(has_reply.sum()) if total else 0
+    unanswered = total - replied
+    negative = int((audit['score'].isin([1, 2, 3]) & ~has_reply).sum()) if total else 0
+    positive = int((audit['score'].isin([4, 5]) & ~has_reply).sum()) if total else 0
+    reply_rate = (unanswered / total * 100) if total else 0
+    star_counts = audit['score'].value_counts().reindex([1,2,3,4,5], fill_value=0) if total else pd.Series({i:0 for i in [1,2,3,4,5]})
+    locale_count = len(coverage_df) if coverage_df is not None and not coverage_df.empty else 0
+    period_end = datetime.now(timezone.utc).date()
+    period_start = period_end - timedelta(days=int(days))
+    language_label = ', '.join(languages) if languages else 'All available languages'
+    scope_label = 'Global (configured country/language combinations)' if country == 'Global' else country
+
+    # Category metrics are unique review counts per category; categories may overlap.
+    cat_rows = []
+    if problem_data is not None and not problem_data.empty:
+        for cat, grp in problem_data.groupby('problem_categories'):
+            unique = grp['review_id'].nunique()
+            neg12 = grp[grp['score'].isin([1,2])]['review_id'].nunique()
+            cat_rows.append((cat, int(unique), int(neg12), (neg12/unique*100 if unique else 0)))
+    cat_rows.sort(key=lambda x: x[1], reverse=True)
+    total_category_matches = sum(x[1] for x in cat_rows)
+    examples = select_export_examples(problem_data, limit=7) if problem_data is not None else pd.DataFrame()
+
+    # Coverage summaries: preserve each country-language combination and its status.
+    coverage_rows = []
+    if coverage_df is not None and not coverage_df.empty:
+        for _, row in coverage_df.iterrows():
+            c_name = next((n for n, v in COUNTRIES.items() if v['code'] == row.get('country')), str(row.get('country','')).upper())
+            lang = str(row.get('language','')).upper()
+            status = row.get('status','unknown')
+            status_text = {'date_boundary_reached':'Reached requested date boundary',
+                           'page_limit':'No – collection cap reached',
+                           'source_exhausted':'Source ended before date boundary',
+                           'error':'Collection error'}.get(status, str(status))
+            coverage_rows.append([f'{c_name} – {lang}', f"{int(row.get('unique_reviews_in_range',0) or 0):,}", status_text])
+    coverage_page_limited = sum(1 for r in coverage_rows if 'cap reached' in r[2])
+    coverage_errors = sum(1 for r in coverage_rows if 'error' in r[2].lower())
+    reached = sum(1 for r in coverage_rows if 'Reached requested' in r[2])
+
+    def header_footer(canvas, document):
+        canvas.saveState()
+        w, h = A4
+        canvas.setFillColor(BRAND_NAVY); canvas.rect(0, h-5*mm, w, 5*mm, fill=1, stroke=0)
+        canvas.setFillColor(BRAND_ORANGE); canvas.rect(w-42*mm, h-5*mm, 42*mm, 5*mm, fill=1, stroke=0)
+        canvas.setStrokeColor(colors.HexColor('#D9DDE5')); canvas.line(18*mm, 13*mm, w-18*mm, 13*mm)
+        canvas.setFont('Helvetica-Bold', 7); canvas.setFillColor(BRAND_NAVY)
+        canvas.drawString(18*mm, 8*mm, 'BRAND')
+        canvas.setFillColor(BRAND_ORANGE); canvas.drawString(27.5*mm, 8*mm, 'FURY')
+        canvas.setFillColor(colors.HexColor('#687083')); canvas.setFont('Helvetica', 7)
+        canvas.drawString(39*mm, 8*mm, f'| {app_name} – App Reviews & Customer Experience Opportunity Audit')
+        canvas.drawRightString(w-18*mm, 8*mm, f'Page {document.page}')
+        canvas.restoreState()
+
+    story = []
+    # PAGE 1 — Cover and Executive Summary
+    story += [Spacer(1, 10*mm), Paragraph('BRANDFURY', ParagraphStyle('logo', fontName='Helvetica-Bold', fontSize=19, textColor=BRAND_ORANGE, spaceAfter=12))]
+    story += [Paragraph(_pdf_safe(app_name).upper(), styles['brandTitle']),
+              Paragraph('App Reviews &amp; Customer Experience<br/>Opportunity Audit', styles['brandSubtitle']),
+              HRFlowable(width='100%', thickness=1.5, color=BRAND_ORANGE), Spacer(1, 5)]
+    meta = [['Prepared by','Brandfury'],['Audit period',f'{period_start:%B %d} – {period_end:%B %d, %Y}'],
+            ['Application',app_name],['Google Play package',app_id],['Audit scope',scope_label],['Languages',language_label]]
+    story.append(_pdf_table(meta, [42*mm, 132*mm], header=False, font_size=8))
+    story += [Spacer(1, 6), Paragraph('Sample scope: this audit covers publicly accessible Google Play reviews collected by Brandfury. Brandfury manages review engagement on both Google Play and the App Store.', styles['smallGrey'])]
+    story += _pdf_section('1. Executive Summary', styles)
+    story.append(Paragraph(
+        f'Brandfury analyzed <b>{total:,}</b> unique Google Play reviews for {_pdf_safe(app_name)} across '
+        f'<b>{locale_count}</b> recorded country and language combinations. '
+        f'<b>{unanswered:,}</b> reviews ({reply_rate:.2f}%) had no recorded public developer reply in the collected data. '
+        f'The sample includes <b>{negative:,}</b> unanswered negative reviews (1–3 stars).', styles['bodySmall']))
+    metric_data = [[f'{total:,}', f'{reply_rate:.2f}%', f'{negative:,}', f'{locale_count:,}'],
+                   ['Unique reviews collected','Unanswered review rate','Unanswered negative reviews','Locales analyzed']]
+    mt = Table([[Paragraph(x, styles['metric']) for x in metric_data[0]],
+                [Paragraph(x, styles['metricLabel']) for x in metric_data[1]]], colWidths=[43.5*mm]*4)
+    mt.setStyle(TableStyle([('BACKGROUND',(0,0),(-1,-1),BRAND_GREY),('LINEABOVE',(0,0),(-1,0),2,BRAND_ORANGE),('VALIGN',(0,0),(-1,-1),'MIDDLE'),('TOPPADDING',(0,0),(-1,-1),8),('BOTTOMPADDING',(0,0),(-1,-1),8)]))
+    story += [mt, Spacer(1, 5), Paragraph('Key findings', styles['Heading3'])]
+    key = [['Metric','Result'],['Unique reviews collected',f'{total:,}'],['Reviews without a recorded reply',f'{unanswered:,}'],
+           ['Reviews with a recorded reply',f'{replied:,}'],['Unanswered review rate',f'{reply_rate:.2f}%'],
+           ['Unanswered negative reviews (1–3 stars)',f'{negative:,}'],['Unanswered positive reviews (4–5 stars)',f'{positive:,}'],['Locales analyzed',str(locale_count)]]
+    story.append(_pdf_table(key,[112*mm,62*mm],font_size=8))
+    story.append(Paragraph('<b>Important:</b> The absence of a recorded public reply does not necessarily mean that the user received no support through other channels. A public developer reply does not prove that the underlying issue was resolved.', styles['callout']))
+
+    # PAGE 2 — Audit at a Glance
+    story.append(PageBreak()); story += _pdf_section('2. Audit at a Glance', styles)
+    glance = [['Review category','Count','Share of all collected reviews'],
+              ['No recorded developer reply',f'{unanswered:,}',f'{(unanswered/total*100 if total else 0):.2f}%'],
+              ['Recorded developer reply',f'{replied:,}',f'{(replied/total*100 if total else 0):.2f}%'],['Total',f'{total:,}','100%']]
+    story.append(_pdf_table(glance,[80*mm,35*mm,59*mm],font_size=8))
+    story += [Spacer(1, 8), Paragraph('Unanswered reviews by star rating', styles['Heading3'])]
+    star_rows = [['Star rating','Reviews','Share']]
+    for star in [1,2,3,4,5]:
+        n = int(star_counts.get(star,0))
+        star_rows.append([f'{star} star' if star == 1 else f'{star} stars',f'{n:,}',f'{(n/total*100 if total else 0):.2f}%'])
+    story.append(_pdf_table(star_rows,[58*mm,58*mm,58*mm],font_size=8))
+    story.append(Paragraph(f'Total reviews without a recorded reply: {unanswered:,} (1 star {int(star_counts.get(1,0)):,} · 2 stars {int(star_counts.get(2,0)):,} · 3 stars {int(star_counts.get(3,0)):,} · 4 stars {int(star_counts.get(4,0)):,} · 5 stars {int(star_counts.get(5,0)):,}).', styles['bodySmall']))
+    story.append(Paragraph('The largest rating group is the most prominent opportunity for public engagement. Star ratings should always be interpreted alongside the actual review text.', styles['bodySmall']))
+
+    # PAGE 3 — Engagement and themes
+    story.append(PageBreak()); story += _pdf_section('3. Where the Engagement Opportunity Exists', styles)
+    engage = [['Group','Reviews without a reply','Potential engagement opportunity'],
+              ['Negative feedback (1–3 stars)',f'{negative:,}','Acknowledge dissatisfaction, gather details, guide users to support, and identify recurring concerns'],
+              ['Positive feedback (4–5 stars)',f'{positive:,}','Thank users, reinforce loyalty, acknowledge suggestions, and identify improvement opportunities'],
+              ['Total',f'{total:,}','']]
+    story.append(_pdf_table(engage,[45*mm,34*mm,95*mm],font_size=7.5))
+    story.append(Paragraph('A low rating does not automatically indicate a confirmed product defect. A high rating does not necessarily mean that the review contains no complaint or suggestion. A structured review-management process considers both rating and review content.', styles['bodySmall']))
+    story += _pdf_section('4. Recurring User Feedback Themes', styles)
+    story.append(Paragraph('Automated multilingual keyword analysis identified the following recurring themes in the collected reviews. Counts represent unique reviews within each category; a review may match more than one category.', styles['bodySmall']))
+    if cat_rows:
+        labels = [x[0] for x in cat_rows[:11]][::-1]
+        vals = [x[1] for x in cat_rows[:11]][::-1]
+        story.append(_pdf_bar_chart(labels, vals))
+        cat_table = [['Problem category','Matched reviews','Rated 1–2 stars']]
+        for cat, count, neg12, pct in cat_rows:
+            cat_table.append([cat,f'{count:,}',f'{neg12:,} ({pct:.0f}%)'])
+        story.append(_pdf_table(cat_table,[82*mm,42*mm,50*mm],font_size=7.5))
+    else:
+        story.append(Paragraph('No recurring themes were identified by the current automated classifier. This does not mean that the app has no user problems.', styles['callout']))
+    story.append(Paragraph(f'Total category matches: {total_category_matches:,}. These are automated category matches, not mutually exclusive categories or verified product defects.', styles['smallGrey']))
+
+    # PAGE 4 — Review examples
+    story.append(PageBreak()); story += _pdf_section('5. Examples from the Collected Reviews', styles)
+    story.append(Paragraph('The following examples are selected from the collected review sample. They illustrate the nature of user feedback and are not presented as a statistically representative sample. Text is screened and anonymized before export.', styles['bodySmall']))
+    ex_rows = [['Date','Rating / Locale','User feedback','Recorded developer response']]
+    lang_names = {'en':'English','de':'German','fr':'French','pt':'Portuguese','ar':'Arabic','it':'Italian','es':'Spanish','id':'Indonesian','tr':'Turkish','hi':'Hindi','th':'Thai'}
+    for _, ex in examples.iterrows():
+        loc = str(ex.get('Developer Reply Status',''))
+        locale_raw = str(ex.get('Review Date',''))
+        # Match the language from collected locale evidence when available.
+        raw_match = pd.DataFrame()
+        if 'content' in audit.columns:
+            safe_texts = audit.apply(lambda r: anonymize_export_text(r.get('content',''), r.get('reviewer')), axis=1)
+            raw_match = audit[safe_texts.eq(str(ex.get('Anonymized Review','')))]
+        lang_code = ''
+        if not raw_match.empty and 'collected_locales' in raw_match.columns:
+            bits = str(raw_match.iloc[0].get('collected_locales','')).split(',')
+            lang_code = bits[0].split('/')[-1].strip() if bits else ''
+        language_text = lang_names.get(lang_code, lang_code.upper() if lang_code else 'Not specified')
+        response_text = 'No reply recorded in the collected data' if loc == 'Without Reply' else 'Developer reply recorded'
+        ex_rows.append([locale_raw, f"{ex.get('Star Rating','')} Star / {language_text}", ex.get('Anonymized Review',''), response_text])
+    if len(ex_rows) == 1:
+        story.append(Paragraph('No suitable anonymized review examples were available for this audit sample.', styles['callout']))
+    else:
+        story.append(_pdf_table(ex_rows,[23*mm,32*mm,83*mm,36*mm],font_size=6.7))
+    story += [Spacer(1, 6), Paragraph('Why these examples matter', styles['Heading3'])]
+    if cat_rows:
+        top = cat_rows[:4]
+        bullets = []
+        for cat, count, neg12, pct in top:
+            bullets.append(f'<b>{_pdf_safe(cat)}:</b> {count:,} matched reviews; {pct:.0f}% rated 1–2 stars.')
+        story.append(Paragraph('• ' + '<br/>• '.join(bullets), styles['bodySmall']))
+
+    # PAGE 5 — Reply activity and Brandfury services
+    story.append(PageBreak()); story += _pdf_section('6. Developer Response Activity', styles)
+    story.append(Paragraph(f'The dataset includes {replied:,} reviews with a recorded developer reply and {unanswered:,} without a recorded public reply during the audit period.', styles['bodySmall']))
+    story.append(Paragraph('Brandfury’s approach focuses on more than simply posting replies. It includes appropriate categorization, escalation where required, and follow-up when a response is possible.', styles['bodySmall']))
+    story += _pdf_section('7. How Brandfury Can Help', styles)
+    story.append(Paragraph('Brandfury proposes a managed review engagement focused on improving the quality and consistency of public review interactions on both Google Play and the App Store.', styles['bodySmall']))
+    service_rows = [['Service area','What Brandfury delivers'],
+        ['Review monitoring','Ongoing monitoring of public app-store feedback'],
+        ['Multilingual engagement','Clear, relevant responses adapted to the language of the user'],
+        ['Negative review handling','Acknowledgment, clarification, troubleshooting guidance, and support direction where appropriate'],
+        ['Positive review engagement','Appreciation, relationship building, and acknowledgment of useful suggestions'],
+        ['Issue categorization','Grouping feedback into technical, account, payment, performance, gameplay, and feature-related themes'],
+        ['Escalation support','Identifying recurring or high-priority concerns for the relevant internal teams'],
+        ['Follow-up','Checking whether the user continues to experience the reported issue when possible'],
+        ['Reporting','Regular summaries of response activity, recurring themes, and outstanding concerns']]
+    story.append(_pdf_table(service_rows,[48*mm,126*mm],font_size=7.5))
+    story.append(Paragraph('The objective is to make public review engagement more consistent, informative, and useful to both users and the internal teams responsible for the product.', styles['bodySmall']))
+
+    # PAGE 6 — Pilot
+    story.append(PageBreak()); story += _pdf_section('8. Proposed Paid Pilot', styles)
+    fee_table = Table([[Paragraph('PROPOSED PILOT FEE', ParagraphStyle('fee1',fontName='Helvetica-Bold',fontSize=9,textColor=BRAND_ORANGE)),
+                        Paragraph(_pdf_safe(pilot_fee), ParagraphStyle('fee2',fontName='Helvetica-Bold',fontSize=22,textColor=colors.white,alignment=TA_RIGHT))]], colWidths=[70*mm,104*mm])
+    fee_table.setStyle(TableStyle([('BACKGROUND',(0,0),(-1,-1),BRAND_NAVY),('BOX',(0,0),(-1,-1),1,BRAND_ORANGE),('VALIGN',(0,0),(-1,-1),'MIDDLE'),('LEFTPADDING',(0,0),(-1,-1),10),('RIGHTPADDING',(0,0),(-1,-1),10),('TOPPADDING',(0,0),(-1,-1),12),('BOTTOMPADDING',(0,0),(-1,-1),12)]))
+    story += [fee_table, Spacer(1, 8), Paragraph('Brandfury proposes an initial paid pilot to demonstrate the value of a structured review-management process. The pilot scope and operational arrangements would be agreed with the relevant team before commencement.', styles['bodySmall']), Paragraph('Proposed deliverables', styles['Heading3'])]
+    deliverables = ['Review monitoring across the agreed platforms and languages.', 'Prioritization of negative and high-visibility feedback.', 'Appropriate responses to selected reviews.', 'Categorization of recurring user concerns.', 'Identification of feedback requiring internal escalation.', 'Follow-up where appropriate and operationally possible.', 'A final performance report with findings and recommendations.']
+    story.append(Paragraph('<br/>'.join(f'<font color="#F45B0B"><b>{i+1}</b></font>   {_pdf_safe(v)}' for i,v in enumerate(deliverables)), styles['bodySmall']))
+    story.append(Paragraph('Please note: The pilot is intended to demonstrate service quality and operational value. It does not guarantee rating increases, issue resolution by the development team, or a specific number of improved reviews.', styles['callout']))
+
+    # PAGE 7 — Why Brandfury and methodology
+    story.append(PageBreak()); story += _pdf_section('9. Why Brandfury', styles)
+    story.append(Paragraph('Brandfury is built around experience in multilingual customer support, community engagement, complaint handling, and app-review management.', styles['bodySmall']))
+    story.append(Paragraph('Our approach is based on three principles:<br/>• <b>Every review deserves appropriate attention:</b> Not every review needs the same response, but every meaningful piece of feedback should be assessed.<br/>• <b>A response should serve a purpose:</b> Generic replies are not a substitute for understanding the user’s concern.<br/>• <b>Feedback should become useful information:</b> Proper categorization and reporting can help teams identify recurring concerns and prioritize follow-up.', styles['bodySmall']))
+    story.append(Paragraph('Brandfury aims to support the relationship between the product and its users through consistent, human, and structured communication.', styles['bodySmall']))
+    story += _pdf_section('10. Methodology and Data Limitations', styles)
+    story.append(Paragraph(f'This audit is based on publicly accessible Google Play review data collected for the selected scope ({_pdf_safe(scope_label)}) during the requested {days}-day period. The dataset was deduplicated by review ID to produce {total:,} unique reviews.', styles['bodySmall']))
+    story += [Paragraph('Collection coverage', styles['Heading3']), Paragraph('Unique reviews fetched by language and country combination are shown below. Counts across storefronts may overlap; the deduplicated audit total is shown separately.', styles['bodySmall'])]
+    if coverage_rows:
+        cov_table = [['Country and language combination','Reviews fetched','Coverage result']] + coverage_rows
+        story.append(_pdf_table(cov_table,[74*mm,34*mm,66*mm],font_size=6.8))
+    else:
+        story.append(Paragraph('No collection coverage records were available for this app and date range. Coverage cannot be verified from the stored collection history.', styles['callout']))
+    story.append(Paragraph(f'Coverage status: {reached} locales reached the requested date boundary; {coverage_page_limited} reached the configured page limit; {coverage_errors} had collection errors.', styles['smallGrey']))
+    limitations = [
+        'Publicly visible replies were used to identify recorded developer responses.',
+        'A missing public reply does not establish that no private support was provided.',
+        'Automated theme counts may overlap and require human interpretation.',
+        'Review excerpts are illustrative examples, not a random or statistically representative sample.',
+        'Translated reviews may contain linguistic ambiguity.',
+        'User allegations are reported as user feedback and are not treated as independently verified facts.',
+        'Country storefronts sharing a language may return overlapping review sets; country-level counts are not additive.',
+        'Locales stopped by a page limit have not been confirmed to cover the full requested date period.',
+        'Automated category matching can assign one review to multiple themes; category counts therefore do not sum to the unique review total.'
+    ]
+    story.append(Paragraph('<b>Additional limitations:</b><br/>' + '<br/>'.join('• ' + _pdf_safe(x) for x in limitations), styles['bodySmall']))
+
+    story += [Paragraph('Interpretation of the findings', styles['Heading3']),
+              Paragraph('A review may be included in more than one problem category, but it is counted once in the overall review total. Theme matches identify topics worth investigating; they do not independently verify the underlying allegation or establish a confirmed defect.', styles['bodySmall']),
+              Paragraph('The collection results reflect reviews made publicly available by Google Play and successfully retrieved by Brandfury. Reaching the requested date stopping condition does not guarantee that every review published in that market was exposed by the source.', styles['bodySmall']),
+              Paragraph('Full review records, reviewer names, account identifiers, and review IDs remain inside Brandfury for internal analysis. The client-facing PDF excludes reviewer names and IDs and includes only selected, screened examples. Automated redaction cannot guarantee removal of every personal detail.', styles['bodySmall'])]
+
+    # Final page — close
+    story.append(PageBreak()); story += _pdf_section('11. Recommended Next Step', styles)
+    story.append(Paragraph(f'Brandfury would welcome the opportunity to discuss a { _pdf_safe(pilot_fee) } paid pilot with the {_pdf_safe(app_name)} team. The pilot would provide a practical way to evaluate the quality of our multilingual engagement, review-handling workflow, issue categorization, and reporting before considering a longer-term collaboration.', styles['bodySmall']))
+    story += [Spacer(1, 12), Paragraph('<b>Prepared by Brandfury</b><br/>Email: Brandfury.agency@outlook.com<br/>Website: https://brandfurysolutions.blogspot.com/', styles['bodySmall'])]
+
+    doc.build(story, onFirstPage=header_footer, onLaterPages=header_footer)
+    buffer.seek(0)
+    return buffer.getvalue()
+
+
+# =========================================================
 # LOGIN
 # =========================================================
 
@@ -1192,7 +1562,7 @@ login()
 # =========================================================
 
 st.sidebar.title("BRANDFURY")
-st.sidebar.caption("Review Intelligence Platform | Compact Audit Export v2")
+st.sidebar.caption("Review Intelligence Platform | Audit Scope & Review Explorer")
 st.sidebar.divider()
 
 st.sidebar.subheader("Application")
@@ -1206,7 +1576,7 @@ app_id = st.sidebar.text_input(
 st.sidebar.divider()
 st.sidebar.subheader("Search & Filters")
 
-days = st.sidebar.selectbox("Date Range", [30, 60, 90], index=0)
+days = st.sidebar.selectbox("Date Range", [30, 60, 90], index=2)
 country = st.sidebar.selectbox(
     "Country", ["Global"] + list(COUNTRIES.keys())
 )
@@ -1216,16 +1586,21 @@ if country == "Global":
 else:
     language_options = COUNTRIES[country]["languages"]
 
+language_defaults = (
+    [lang for lang in PRIORITY_LANGUAGES if lang in language_options]
+    if country == "Global" else language_options
+)
 languages = st.sidebar.multiselect(
-    "Language", options=language_options, default=language_options
+    "Language", options=language_options, default=language_defaults
 )
 
+st.sidebar.caption("The next two filters affect Review Records only, not audit totals or charts.")
 stars = st.sidebar.selectbox(
-    "Star Rating", ["All Stars", "1", "2", "3", "4", "5"]
+    "Review Records — Star Rating", ["All Stars", "1", "2", "3", "4", "5"]
 )
 
 reply_status = st.sidebar.selectbox(
-    "Developer Reply Status",
+    "Review Records — Developer Reply Status",
     ["All Reviews", "With Reply", "Without Reply"]
 )
 
@@ -1356,24 +1731,27 @@ tab_overview, tab_problems, tab_coverage, tab_reviews, tab_ai_audit = st.tabs([
 # =========================================================
 
 with tab_overview:
-    if df.empty:
-        st.info("No matching reviews found. Use Collect Reviews.")
+    # Audit KPIs and charts always use the complete date/country/language scope.
+    # Star and reply filters are reserved for Review Records exploration.
+    if audit_df.empty:
+        st.info("No reviews in the selected audit scope. Use Collect Reviews.")
     else:
-        total = len(df)
+        total = len(audit_df)
         star_counts = (
-            df["score"].value_counts()
+            audit_df["score"].value_counts()
             .reindex([1, 2, 3, 4, 5], fill_value=0)
             .astype(int)
         )
-        average = df["score"].mean()
+        average = audit_df["score"].mean()
         has_reply = (
-            df["reply_content"].fillna("").str.strip() != ""
+            audit_df["reply_content"].fillna("").str.strip() != ""
         )
         with_reply = int(has_reply.sum())
         without_reply = total - with_reply
-        low_ratings = int(df["score"].isin([1, 2]).sum())
+        low_ratings = int(audit_df["score"].isin([1, 2]).sum())
 
-        st.subheader(f"Overview — Last {days} Days")
+        st.subheader(f"Audit Overview — Last {days} Days")
+        st.caption("Complete selected audit scope: all 1–5 star reviews, with and without developer replies.")
         c1, c2, c3, c4 = st.columns(4)
         c1.metric("Total Reviews", f"{total:,}")
         c2.metric("1–2 Star Reviews", f"{low_ratings:,}")
@@ -1423,17 +1801,17 @@ problem_df = pd.DataFrame()
 with tab_problems:
     st.header("User Problem Intelligence")
     st.caption(
-        "Problem categories and chart labels are displayed in English. "
-        "Original review text remains unchanged."
+        "Problem Intelligence uses the complete selected audit scope, regardless of Review Records filters. "
+        "Problem categories and chart labels are displayed in English; original review text remains unchanged."
     )
 
-    if df.empty:
+    if audit_df.empty:
         st.info("Collect reviews first to generate problem analysis.")
     else:
-        problem_df = build_problem_data(df)
+        problem_df = build_problem_data(audit_df)
 
-        analyzed_reviews = df[
-            df["content"].fillna("").str.strip() != ""
+        analyzed_reviews = audit_df[
+            audit_df["content"].fillna("").str.strip() != ""
         ].copy()
         analyzed_reviews["problem_categories"] = analyzed_reviews[
             "content"
@@ -1612,6 +1990,12 @@ with tab_problems:
 with tab_coverage:
     st.header("Coverage & Accuracy Check")
     coverage = load_coverage(app_id, days)
+    # Coverage must describe the same selected audit scope as the review data.
+    if not coverage.empty:
+        if country != "Global":
+            coverage = coverage[coverage["country"] == COUNTRIES[country]["code"]]
+        if languages:
+            coverage = coverage[coverage["language"].isin(languages)]
 
     if coverage.empty:
         st.info(
@@ -1693,45 +2077,73 @@ with tab_coverage:
 
 with tab_reviews:
     st.header("Review Records")
+    st.caption(
+        "These filters narrow only the individual records shown here. "
+        "They do not change Overview, Problem Intelligence, audit statistics or the PDF."
+    )
 
     if df.empty:
-        st.info("No matching reviews found.")
+        st.info("No review records match the selected exploration filters.")
     else:
-        display_df = df.copy()
-
-        display_df["Reply Status"] = display_df[
-            "reply_content"
-        ].fillna("").str.strip().apply(
-            lambda value: "With Reply" if value else "Without Reply"
+        records_view = df.copy()
+        records_view["Problem Categories"] = records_view["content"].apply(
+            lambda value: ", ".join(classify_review(value)) or "Unmatched"
         )
-
-        display_df["Review Date"] = display_df[
-            "review_date"
-        ].dt.strftime("%Y-%m-%d %H:%M UTC")
-
-        display_df = display_df.rename(columns={
-            "review_id": "Review ID",
-            "reviewer": "Reviewer",
-            "content": "Review",
-            "score": "Stars",
-            "app_version": "App Version",
-            "reply_content": "Developer Reply",
-            "reply_date": "Reply Date"
-        })
-
-        columns = [
-            "Review ID", "Reviewer", "Review", "Stars",
-            "Review Date", "App Version", "Developer Reply",
-            "Reply Status"
-        ]
-
-        st.dataframe(
-            display_df[columns],
-            use_container_width=True,
-            hide_index=True
+        category_options = ["All Categories"] + sorted(
+            category for category in PROBLEM_KEYWORDS.keys()
+        ) + ["Unmatched"]
+        selected_record_category = st.selectbox(
+            "Problem Category", category_options, key="review_records_category"
         )
+        if selected_record_category != "All Categories":
+            if selected_record_category == "Unmatched":
+                records_view = records_view[
+                    records_view["Problem Categories"] == "Unmatched"
+                ]
+            else:
+                records_view = records_view[
+                    records_view["Problem Categories"].str.split(", ").apply(
+                        lambda values: selected_record_category in values
+                    )
+                ]
 
+        st.caption(
+            f"Showing {len(records_view):,} records after exploration filters; "
+            f"{len(audit_df):,} reviews remain in the complete audit scope."
+        )
+        if records_view.empty:
+            st.info("No records match this category.")
+        else:
+            records_view["Reply Status"] = records_view[
+                "reply_content"
+            ].fillna("").str.strip().apply(
+                lambda value: "With Reply" if value else "Without Reply"
+            )
 
+            records_view["Review Date"] = records_view[
+                "review_date"
+            ].dt.strftime("%Y-%m-%d %H:%M UTC")
+
+            records_view = records_view.rename(columns={
+                "review_id": "Review ID",
+                "reviewer": "Reviewer",
+                "content": "Review",
+                "score": "Stars",
+                "app_version": "App Version",
+                "reply_content": "Developer Reply",
+                "reply_date": "Reply Date"
+            })
+
+            columns = [
+                "Review ID", "Reviewer", "Review", "Stars",
+                "Review Date", "App Version", "Developer Reply",
+                "Reply Status", "Problem Categories"
+            ]
+            st.dataframe(
+                records_view[columns],
+                use_container_width=True,
+                hide_index=True
+            )
 
 
 # =========================================================
@@ -1739,75 +2151,42 @@ with tab_reviews:
 # =========================================================
 
 with tab_ai_audit:
-    st.header("AI Audit Export")
-    st.info(
-        "COMPACT WORKBOOK EXPORT v2 — one complete Excel workbook; no 100-review "
-        "patches, no batch copy/paste exports, and no individual review IDs."
-    )
-    st.caption(
-        "This export uses one consistent dataset and ignores the sidebar's "
-        "star-rating and developer-reply filters. Date, country, and language "
-        "filters remain active."
-    )
+    st.header("Generate Client Audit")
+    st.caption("Generate the finished Brandfury PDF using the approved 11-section audit structure.")
+    audit_coverage = load_coverage(app_id, days)
+    pilot_fee = st.text_input("Proposed pilot fee", value="USD 2,000")
 
-    st.subheader("Star Rating × Developer Reply Statistics")
-    st.dataframe(
-        audit_statistics,
-        use_container_width=True,
-        hide_index=False
-    )
-
-    audit_total = int(audit_statistics.loc["Total", "Total"])
-    reply_total = int(audit_statistics.loc["Total", "With Reply"])
-    no_reply_total = int(audit_statistics.loc["Total", "Without Reply"])
-
-    m1, m2, m3 = st.columns(3)
-    m1.metric("Total Audit Reviews", f"{audit_total:,}")
-    m2.metric("With Developer Reply", f"{reply_total:,}")
-    m3.metric("Without Developer Reply", f"{no_reply_total:,}")
-
-    if reply_total + no_reply_total == audit_total:
-        st.success("Validation passed: reply-status counts equal the audit review total.")
+    total_for_pdf = len(audit_df)
+    if total_for_pdf == 0:
+        st.warning("No reviews are available for this audit scope yet. Collect reviews before generating the client report.")
     else:
-        st.error("Validation failed: reply-status counts do not equal the audit review total.")
+        reply_mask_pdf = audit_df["reply_content"].fillna("").astype(str).str.strip().ne("")
+        a, b, c, d = st.columns(4)
+        a.metric("Unique reviews", f"{total_for_pdf:,}")
+        b.metric("Without public reply", f"{int((~reply_mask_pdf).sum()):,}")
+        c.metric("Negative reviews (1–3 stars)", f"{int(audit_df['score'].isin([1,2,3]).sum()):,}")
+        d.metric("Locales with coverage records", f"{len(audit_coverage):,}")
 
-    st.subheader("Focused Five-Section Audit Workbook")
-    st.write(
-        "Download one compact Excel workbook with Overview metrics, Problem "
-        "Intelligence summaries and selected original examples, Coverage & "
-        "Accuracy, and AI Audit statistics by star rating and developer-reply "
-        "status. Full review records and review IDs remain available inside "
-        "Brandfury and are intentionally excluded from this download."
-    )
-    safe_app_name = re.sub(r"[^A-Za-z0-9_-]+", "_", app_name).strip("_") or "App"
-    # Streamlit invokes this callback only when the user clicks Download,
-    # so large workbooks are not rebuilt on every dashboard rerun.
-    st.download_button(
-        "Download Complete Brandfury Audit Workbook (.xlsx)",
-        data=lambda: build_complete_audit_workbook(
-            app_name=app_name,
-            app_id=app_id,
-            days=days,
-            country=country,
-            languages=languages,
-            stars=stars,
-            reply_status=reply_status,
-            filtered_df=df,
-            audit_df=audit_df,
-            audit_statistics=audit_statistics,
-            coverage_df=load_coverage(app_id, days),
-            problem_df=problem_df,
-        ),
-        file_name=f"{safe_app_name}_Complete_Brandfury_Audit.xlsx",
-        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-        use_container_width=True,
-    )
-    st.caption(
-        "The workbook contains summary tables and up to five newest original "
-        "review examples per problem category. It does not contain every review, "
-        "review IDs, or repeated review batches. Full records remain accessible "
-        "in the app."
-    )
+        st.info("The PDF uses the full selected audit dataset (all 1–5 star reviews), not the dashboard's star-rating or reply-status filters. Individual reviewer names, review IDs and full raw review records are excluded from the client report.")
+        safe_app_name = re.sub(r"[^A-Za-z0-9_-]+", "_", app_name).strip("_") or "App"
+        st.download_button(
+            "Download Finished Brandfury Audit (PDF)",
+            data=lambda: build_branded_audit_pdf(
+                app_name=app_name,
+                app_id=app_id,
+                days=days,
+                country=country,
+                languages=languages,
+                audit_df=audit_df,
+                coverage_df=audit_coverage,
+                problem_data=build_problem_data(audit_df),
+                pilot_fee=pilot_fee.strip() or "To be agreed",
+            ),
+            file_name=f"{safe_app_name}_Brandfury_Opportunity_Audit.pdf",
+            mime="application/pdf",
+            use_container_width=True,
+        )
+        st.caption("The report contains the 11 approved sections, coverage disclosures, anonymized examples and Brandfury's standard service and pilot sections. Review counts and examples are generated from the selected app's collected data.")
 
 
 # =========================================================
