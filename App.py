@@ -935,9 +935,38 @@ def make_word_report(meta, df, locale_results, analysis):
     doc.add_paragraph('Brandfury provides review operations, customer-experience analysis and feedback coordination. It cannot independently resolve game bugs, server capacity, account restrictions, matchmaking, payment decisions or other product issues; those require investigation and action by KONAMI’s authorised teams.')
 
     doc.add_heading('11. Contact Brandfury', level=1)
-    doc.add_paragraph(f'Email: {BRAND_EMAIL}')
-    doc.add_paragraph('WhatsApp: +351 928 305 852')
-    doc.add_paragraph('Website: brandfurysolutions.blogspot.com')
+
+    def add_hyperlink(paragraph, label, url):
+        # Create a real Word hyperlink relationship (not merely colored text).
+        part = paragraph.part
+        relationship_id = part.relate_to(
+            url,
+            'http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink',
+            is_external=True,
+        )
+        hyperlink = OxmlElement('w:hyperlink')
+        hyperlink.set(qn('r:id'), relationship_id)
+        run = OxmlElement('w:r')
+        run_properties = OxmlElement('w:rPr')
+        color = OxmlElement('w:color')
+        color.set(qn('w:val'), orange)
+        run_properties.append(color)
+        underline = OxmlElement('w:u')
+        underline.set(qn('w:val'), 'single')
+        run_properties.append(underline)
+        run.append(run_properties)
+        text = OxmlElement('w:t')
+        text.text = label
+        run.append(text)
+        hyperlink.append(run)
+        paragraph._p.append(hyperlink)
+
+    p = doc.add_paragraph('Email: ')
+    add_hyperlink(p, BRAND_EMAIL, f'mailto:{BRAND_EMAIL}')
+    p = doc.add_paragraph('WhatsApp: ')
+    add_hyperlink(p, '+351 928 305 852', BRAND_WHATSAPP)
+    p = doc.add_paragraph('Website: ')
+    add_hyperlink(p, 'brandfurysolutions.blogspot.com', BRAND_WEBSITE)
     doc.add_paragraph('BRANDFURY · BEYOND REVIEWS. BEYOND REPLIES. BETTER CUSTOMER EXPERIENCES.')
 
     output = io.BytesIO()
