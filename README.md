@@ -1,64 +1,54 @@
 # Brandfury Review Intelligence
 
-## Purpose
+Client-ready Google Play review audit and reporting application built with Streamlit.
 
-A temporary-session Google Play review audit tool for preparing client-facing Brandfury reports. It collects, deduplicates, analyses and exports a rolling 60-day review sample. It does not maintain a permanent review database or customer account archive.
+## What it does
 
-## Supported languages and designated source markets
+- Collects public Google Play reviews within a rolling 60-day audit window.
+- Supports exactly six languages: English (`en`), Spanish (`es`), German (`de`), Arabic (`ar`), Portuguese (`pt`), and French (`fr`).
+- Uses one declared source market per language: US, Spain, Germany, Egypt, Portugal, and France respectively. German collection is Germany only.
+- Requests reviews newest-first, with a maximum of 50 pages per selected language/source-market stream.
+- Deduplicates reviews globally by review ID across streams.
+- Preserves successful streams if another stream fails or is incomplete.
+- Separates cutoff reached, source exhausted, no reviews, failed/partial collection, and page-limit conditions.
+- Provides executive metrics, star-rating distribution, reply coverage, market/language performance, sentiment indicators, negative feedback, and recurring keyword themes.
+- Exports a branded PDF audit, an Excel workbook, and CSV review data.
 
-| Language | Code | Google Play source market |
-|---|---|---|
-| English | `en` | United States (`us`) |
-| Spanish | `es` | Spain (`es`) |
-| German | `de` | Germany (`de`) |
-| Arabic | `ar` | Egypt (`eg`) |
-| Portuguese | `pt` | Portugal (`pt`) |
-| French | `fr` | France (`fr`) |
+## Collection methodology and limitations
 
-The six languages above are the only supported languages. Each is collected from its designated source market. Google Play review retrieval is market-dependent, so these are source-market samples, not worldwide language totals.
+Google Play review retrieval is market-dependent. The six streams are samples from their named source markets, not a worldwide census of people writing in each language. The audit includes reviews dated within the 60 days preceding collection. A maximum of 50 page requests is allowed per stream. Google Play availability, pagination, throttling, and locale coverage may affect completeness. A missing recorded public developer reply does not establish that the company provided no private customer support. Sentiment is primarily inferred from star ratings; recurring themes are keyword-assisted indicators, not verified root-cause analysis.
 
-## Fixed collection rules
+## Repository files
 
-- Rolling 60-day review window, calculated at the start of each audit.
-- Newest-first collection.
-- Maximum 50 pages per selected language/source-market stream, requesting up to 100 reviews per page.
-- Global deduplication by Google Play review ID across all selected streams.
-- Successful streams are retained if another stream fails or is partial.
-- Collection states are distinguished: completed, no in-window reviews, page limit reached, partial, or failed.
-- Reaching the 50-page cap is disclosed as a coverage limitation, not labelled as a failed request.
-- Collection status is shown once per source-market/language pair.
-
-## Client report and exports
-
-The branded PDF includes an executive summary, audit period and package details, review and reply KPIs, 1–5-star counts and shares, sentiment indicators, language/source-market performance, recurring themes, representative negative feedback, collection coverage, methodology limitations, and clickable Brandfury contact links. The Brandfury logo asset is included in `assets/`.
-
-The Excel workbook contains an executive summary, individual review records, collection status, language/source-market performance, rating distribution, sentiment, and themes. CSV contains the individual review records.
+- `App.py` — Streamlit application (capital A; keep this exact filename).
+- `requirements.txt` — Python dependencies.
+- `README.md` — setup and methodology.
+- `brandfury-logo.png` — Brandfury logo used in the interface and PDF report.
 
 ## Run locally
 
-1. Use Python 3.10 or newer.
-2. Install dependencies:
+1. Install Python 3.10 or newer.
+2. Open a terminal in the project folder.
+3. Install dependencies:
 
    ```bash
    pip install -r requirements.txt
    ```
 
-3. Start the app:
+4. Start the application (note the capital A):
 
    ```bash
-   streamlit run app.py
+   streamlit run App.py
    ```
 
-4. Enter the Google Play package ID, choose one or more of the six supported languages (all six are selected by default), and start the audit.
+5. Enter a Google Play package ID, choose one or more of the six supported languages, and start the audit.
 
-## Session and performance behavior
+## Session and data handling
 
-- Review data and generated exports remain in Streamlit session memory only. Download them before refreshing or closing the session.
-- Switching dashboard sections does not recollect reviews or change the dataset.
-- PDF generation is performed once after collection and cached in session state. Downloading an existing PDF does not recollect reviews or regenerate it.
-- Excel and CSV are prepared on request from the current in-memory audit.
-- Collection is synchronous and may take time. Google Play throttling, pagination, availability, and locale behavior can affect duration and completeness.
+Audit data and prepared exports are held in Streamlit session memory only. The application does not create user accounts or a permanent review database. Download PDF, Excel, and CSV outputs before refreshing or closing the session. Changing sidebar navigation does not start a new collection. A new audit replaces the previous in-memory audit.
 
-## Validation boundary
+## Brandfury contact
 
-The source is syntax-compiled and the PDF generator is tested with synthetic review data. A live Google Play collection and hosted Streamlit deployment have not been verified as part of this package.
+- Website: https://brandfurysolutions.blogspot.com/
+- Email: Brandfury.agency@outlook.com
+- WhatsApp: +351 928 305 852

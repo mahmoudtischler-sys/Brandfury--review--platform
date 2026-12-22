@@ -3,6 +3,7 @@ import re
 import time
 import hashlib
 from pathlib import Path
+from xml.sax.saxutils import escape
 from datetime import datetime, timedelta, timezone
 from collections import Counter
 
@@ -22,7 +23,6 @@ from reportlab.platypus import (
 from reportlab.pdfbase import pdfmetrics
 from reportlab.pdfbase.ttfonts import TTFont
 from reportlab.lib.utils import ImageReader
-from reportlab.pdfgen import canvas
 
 try:
     import arabic_reshaper
@@ -60,14 +60,9 @@ AUDIT_DAYS = 60
 MAX_PAGES_PER_LOCALE = 50
 PAGE_SIZE = 100
 APP_VERSION = "1.1.0"
-BRAND_EMAIL = "Brandfury.agency@outlook.com"
-BRAND_WEBSITE = "https://brandfurysolutions.blogspot.com/"
-BRAND_WHATSAPP = "https://wa.me/351928305852"
-BRAND_LOGO_PATH = str(Path(__file__).parent / "assets" / "Brandfury Flame Mark.png")
-NAVY = "#111827"
-ORANGE = "#ff5a00"
-PALE = "#f3f4f6"
-
+BRAND_LOGO = Path(__file__).parent / "brandfury-logo.png"
+BRAND_NAVY = "#111A35"
+BRAND_ORANGE = "#FF5A1F"
 
 st.markdown("""
 <style>
@@ -77,9 +72,12 @@ st.markdown("""
 .metric-card {border:1px solid rgba(120,120,120,.22);border-radius:12px;padding:14px 16px}
 .small-muted {color:#64748b;font-size:.85rem}
 section[data-testid="stSidebar"] {min-width: 260px;}
+.brand-accent {color:#ff5a1f;font-weight:800;}
 </style>
 """, unsafe_allow_html=True)
 
+if BRAND_LOGO.exists():
+    st.image(str(BRAND_LOGO), width=250)
 st.markdown('<div class="brand-title">BRANDFURY <span style="color:#64748b">/ REVIEW INTELLIGENCE</span></div>', unsafe_allow_html=True)
 st.markdown('<div class="brand-sub">Google Play review audits · Client-ready reporting</div>', unsafe_allow_html=True)
 st.divider()
@@ -148,28 +146,25 @@ def normalise_review(raw, country, language):
     }
 
 def collect_locale(package_id, country, language, cutoff, progress_callback=None):
-    """Collect at most 50 API pages, each requested as a 100-review page."""
+    """Collect newest-first, stopping only at the 60-day boundary, exhaustion, or 50 pages."""
     token = None
     seen = set()
     rows = []
     pages = 0
     status = "complete"
     error = ""
-    old_page_seen = False
-
+    cutoff_reached = False
+    exhausted = False
     while pages < MAX_PAGES_PER_LOCALE:
         attempt = 0
         batch = None
         while attempt < 3:
             try:
-                batch, token = gp_reviews(
-                    package_id,
-                    lang=language,
-                    country=country.lower(),
-                    sort=Sort.NEWEST,
-                    count=PAGE_SIZE,
-                    continuation_token=token,
+                batch, next_token = gp_reviews(
+                    package_id, lang=language, country=country.lower(),
+                    sort=Sort.NEWEST, count=PAGE_SIZE, continuation_token=token,
                 )
+                token = next_token
                 break
             except Exception as exc:
                 attempt += 1
@@ -183,8 +178,8 @@ def collect_locale(package_id, country, language, cutoff, progress_callback=None
             break
         pages += 1
         if not batch:
+            exhausted = True
             break
-
         page_old_count = 0
         for raw in batch:
             row = normalise_review(raw, country, language)
@@ -198,30 +193,33 @@ def collect_locale(package_id, country, language, cutoff, progress_callback=None
                 page_old_count += 1
                 continue
             rows.append(row)
-
         if progress_callback:
             progress_callback(pages, len(rows), status)
-
-        # Google returns newest-first. Once the page contains older reviews,
-        # subsequent pages should not be needed for a rolling-window audit.
+        # The API is requested newest-first. Seeing any older-than-cutoff row
+        # means the stream has reached the audit boundary; do not fetch older pages.
         if page_old_count:
-            old_page_seen = True
+            cutoff_reached = True
             break
         if token is None:
+            exhausted = True
             break
-        time.sleep(0.15)
-
-    if pages >= MAX_PAGES_PER_LOCALE and not old_page_seen and token is not None:
-        status = "page_limit_reached"
-    elif status == "complete" and not rows:
-        status = "no_reviews"
+        if pages < MAX_PAGES_PER_LOCALE:
+            time.sleep(0.2)
+    if status not in ("failed", "partial"):
+        if cutoff_reached:
+            status = "cutoff_reached"
+        elif pages >= MAX_PAGES_PER_LOCALE and token is not None:
+            status = "page_limit_reached"
+        elif not rows:
+            status = "no_reviews"
+        elif exhausted:
+            status = "source_exhausted"
+        else:
+            status = "complete"
     return rows, {
-        "country": country.upper(),
-        "language": language,
-        "pages": pages,
-        "reviews": len(rows),
-        "status": status,
-        "error": error,
+        "country": country.upper(), "language": language, "pages": pages,
+        "reviews": len(rows), "status": status, "error": error,
+        "cutoff_reached": cutoff_reached, "source_exhausted": exhausted,
     }
 
 # Lightweight, explainable keyword categories. Not an AI classifier.
@@ -240,10 +238,14 @@ NEGATIVE_WORDS = ["bad", "terrible", "worst", "hate", "useless", "broken", "awfu
 def classify_review(row):
     text = (safe_text(row.get("review_text"))).lower()
     rating = row.get("rating")
-    if isinstance(rating, (int, float)):
-        if rating <= 2:
+    try:
+        numeric_rating = float(rating)
+    except (TypeError, ValueError):
+        numeric_rating = None
+    if numeric_rating is not None and 1 <= numeric_rating <= 5:
+        if numeric_rating <= 2:
             sentiment = "Negative"
-        elif rating == 3:
+        elif numeric_rating == 3:
             sentiment = "Neutral"
         else:
             sentiment = "Positive"
@@ -264,13 +266,16 @@ def build_analysis(df):
     classified = work.apply(classify_review, axis=1)
     work["sentiment"] = [x[0] for x in classified]
     work["themes"] = [x[1] for x in classified]
-    valid_ratings = pd.to_numeric(work["rating"], errors="coerce").dropna()
+    numeric_ratings = pd.to_numeric(work["rating"], errors="coerce")
+    valid_ratings = numeric_ratings.dropna()
     n = len(work)
-    responded = int(work["has_developer_reply"].fillna(False).astype(bool).sum())
+    replied_flags = work["has_developer_reply"].fillna(False).astype(bool)
+    responded = int(replied_flags.sum())
+    star_counts = {star: int((numeric_ratings == star).sum()) for star in range(1, 6)}
     summary = {
         "total": n,
         "average_rating": float(valid_ratings.mean()) if len(valid_ratings) else None,
-        "one_two": int((pd.to_numeric(work["rating"], errors="coerce") <= 2).sum()),
+        "one_two": star_counts[1] + star_counts[2],
         "negative_pct": float((work["sentiment"] == "Negative").mean() * 100),
         "positive_pct": float((work["sentiment"] == "Positive").mean() * 100),
         "neutral_pct": float((work["sentiment"] == "Neutral").mean() * 100),
@@ -278,20 +283,20 @@ def build_analysis(df):
         "unanswered": n - responded,
         "response_pct": responded / n * 100 if n else 0,
         "unanswered_pct": (n - responded) / n * 100 if n else 0,
-        "responded_pct": responded / n * 100 if n else 0,
+        "star_counts": star_counts,
     }
-    ratings = work["rating"].value_counts().reindex([1, 2, 3, 4, 5], fill_value=0).rename_axis("rating").reset_index(name="reviews")
-    ratings["share_pct"] = ratings["reviews"].apply(lambda value: value / n * 100 if n else 0)
+    ratings = pd.DataFrame([{"rating": star, "reviews": star_counts[star],
+                             "percentage": star_counts[star] / n * 100 if n else 0}
+                            for star in range(1, 6)])
     sentiments = work["sentiment"].value_counts().rename_axis("sentiment").reset_index(name="reviews")
+    sentiments["percentage"] = sentiments["reviews"] / n * 100
     markets = work.groupby(["country", "language"], dropna=False).agg(
-        reviews=("review_id", "count"),
-        average_rating=("rating", "mean"),
+        reviews=("review_id", "count"), average_rating=("rating", "mean"),
         developer_replies=("has_developer_reply", "sum"),
     ).reset_index()
     markets["reply_coverage_pct"] = markets["developer_replies"] / markets["reviews"] * 100
     languages = work.groupby("language", dropna=False).agg(
-        reviews=("review_id", "count"),
-        average_rating=("rating", "mean"),
+        reviews=("review_id", "count"), average_rating=("rating", "mean"),
         developer_replies=("has_developer_reply", "sum"),
         source_markets=("country", lambda values: ", ".join(sorted(set(values.dropna().astype(str))))),
     ).reset_index()
@@ -300,8 +305,10 @@ def build_analysis(df):
     for values in work["themes"]:
         theme_counter.update(values)
     themes = pd.DataFrame(theme_counter.most_common(), columns=["theme", "reviews"])
-    result = {"summary": summary, "markets": markets, "languages": languages, "ratings": ratings,
-              "sentiments": sentiments, "themes": themes, "classified": work}
+    if not themes.empty:
+        themes["percentage"] = themes["reviews"] / n * 100
+    result = {"summary": summary, "markets": markets, "languages": languages,
+              "ratings": ratings, "sentiments": sentiments, "themes": themes, "classified": work}
     return result, time.perf_counter() - start
 
 def make_chart_bytes(df, x, y, title, xlabel="", ylabel="Reviews", kind="bar"):
@@ -310,11 +317,10 @@ def make_chart_bytes(df, x, y, title, xlabel="", ylabel="Reviews", kind="bar"):
         ax.text(.5, .5, "No data available", ha="center", va="center")
         ax.set_axis_off()
     elif kind == "pie":
-        ax.pie(df[y], labels=df[x], autopct="%1.0f%%", startangle=90,
-               colors=["#ff5a00", "#172554", "#f59e0b", "#64748b", "#cbd5e1"])
+        ax.pie(df[y], labels=df[x], autopct="%1.0f%%", startangle=90)
         ax.axis("equal")
     else:
-        ax.bar(df[x].astype(str), df[y], color="#ff5a00")
+        ax.bar(df[x].astype(str), df[y])
         ax.set_xlabel(xlabel)
         ax.set_ylabel(ylabel)
         ax.tick_params(axis="x", rotation=25)
@@ -357,259 +363,182 @@ def register_pdf_font():
     return "Helvetica"
 
 def generate_pdf(meta, analysis, locale_results):
-    """Create the branded, multi-section Brandfury client audit."""
-    started = time.perf_counter()
+    start = time.perf_counter()
     output = io.BytesIO()
     font_name = register_pdf_font()
-    page_w, page_h = A4
-    left = right = 17 * mm
-    top = 19 * mm
-    bottom = 18 * mm
     doc = SimpleDocTemplate(
-        output, pagesize=A4, rightMargin=right, leftMargin=left,
-        topMargin=top, bottomMargin=bottom,
-        title="Brandfury | App Reviews & Customer Experience Audit",
-        author="Brandfury",
-        subject="Google Play review audit and customer experience analysis",
+        output, pagesize=A4, rightMargin=17*mm, leftMargin=17*mm,
+        topMargin=17*mm, bottomMargin=20*mm, title="Brandfury Review Audit"
     )
     styles = getSampleStyleSheet()
-    styles.add(ParagraphStyle(name="BFTitle", parent=styles["Title"], fontName=font_name,
-        fontSize=25, leading=30, textColor=colors.HexColor(NAVY), alignment=TA_LEFT, spaceAfter=5))
-    styles.add(ParagraphStyle(name="BFSubtitle", parent=styles["Heading2"], fontName=font_name,
-        fontSize=15, leading=19, textColor=colors.HexColor(ORANGE), spaceAfter=7))
-    styles.add(ParagraphStyle(name="BFSection", parent=styles["Heading2"], fontName=font_name,
-        fontSize=14, leading=18, textColor=colors.HexColor(NAVY), spaceBefore=9, spaceAfter=6,
-        borderColor=colors.HexColor(ORANGE), borderWidth=0, borderPadding=0))
-    styles.add(ParagraphStyle(name="BFBody", parent=styles["BodyText"], fontName=font_name,
-        fontSize=8.5, leading=12, textColor=colors.HexColor("#263244"), spaceAfter=5))
-    styles.add(ParagraphStyle(name="BFSmall", parent=styles["BodyText"], fontName=font_name,
-        fontSize=7, leading=9, textColor=colors.HexColor("#526078"), spaceAfter=3))
-    styles.add(ParagraphStyle(name="BFKPI", parent=styles["BodyText"], fontName=font_name,
-        fontSize=18, leading=21, alignment=1, textColor=colors.HexColor(NAVY)))
-    styles.add(ParagraphStyle(name="BFKPIlabel", parent=styles["BodyText"], fontName=font_name,
-        fontSize=7, leading=9, alignment=1, textColor=colors.HexColor("#64748b")))
-
-    def page_decor(c, d):
-        c.saveState()
-        if d.page == 1:
-            c.setFillColor(colors.HexColor(NAVY))
-            c.rect(0, page_h - 8*mm, page_w, 8*mm, fill=1, stroke=0)
-            c.setFillColor(colors.HexColor(ORANGE))
-            c.rect(page_w - 55*mm, page_h - 8*mm, 55*mm, 8*mm, fill=1, stroke=0)
-            if Path(BRAND_LOGO_PATH).exists():
-                c.drawImage(BRAND_LOGO_PATH, left, page_h - 57*mm, width=63*mm, height=42*mm,
-                            preserveAspectRatio=True, mask='auto', anchor='c')
-            c.setStrokeColor(colors.HexColor(ORANGE))
-            c.setLineWidth(1.2)
-            c.line(left, 15*mm, page_w-right, 15*mm)
-            c.setFont("Helvetica-Bold", 6.8)
-            c.setFillColor(colors.HexColor(NAVY))
-            c.drawString(left, 9*mm, "BRAND")
-            c.setFillColor(colors.HexColor(ORANGE))
-            c.drawString(left+9*mm, 9*mm, "FURY")
-            c.setFillColor(colors.HexColor("#64748b"))
-            c.setFont("Helvetica", 6.8)
-            c.drawRightString(page_w-right, 9*mm, "Page 1")
-        else:
-            c.setFillColor(colors.HexColor(NAVY))
-            c.rect(0, page_h - 7*mm, page_w, 7*mm, fill=1, stroke=0)
-            c.setFillColor(colors.HexColor(ORANGE))
-            c.rect(page_w - 38*mm, page_h - 7*mm, 38*mm, 7*mm, fill=1, stroke=0)
-            c.setFont("Helvetica-Bold", 8)
-            c.setFillColor(colors.HexColor(NAVY))
-            c.drawString(left, page_h - 13*mm, "BRANDFURY")
-            c.setStrokeColor(colors.HexColor("#d7dce4"))
-            c.line(left, 14*mm, page_w-right, 14*mm)
-            c.setFont("Helvetica-Bold", 6.8)
-            c.setFillColor(colors.HexColor(NAVY))
-            c.drawString(left, 9*mm, "BRAND")
-            c.setFillColor(colors.HexColor(ORANGE))
-            c.drawString(left+9*mm, 9*mm, "FURY")
-            c.setFillColor(colors.HexColor("#64748b"))
-            c.setFont("Helvetica", 6.8)
-            c.drawRightString(page_w-right, 9*mm, f"Page {d.page}")
-        c.restoreState()
-
+    styles.add(ParagraphStyle(name="BrandTitle", parent=styles["Title"], fontName=font_name,
+                              fontSize=25, leading=30, textColor=colors.HexColor("#172554"), alignment=TA_LEFT))
+    styles.add(ParagraphStyle(name="Section", parent=styles["Heading2"], fontName=font_name,
+                              textColor=colors.HexColor("#FF5A1F"), spaceBefore=10, spaceAfter=7))
+    styles.add(ParagraphStyle(name="BodyUnicode", parent=styles["BodyText"], fontName=font_name,
+                              fontSize=8.5, leading=12))
+    styles.add(ParagraphStyle(name="SmallUnicode", parent=styles["BodyText"], fontName=font_name,
+                              fontSize=7, leading=9))
+    story = []
     summary = analysis["summary"]
-    total = int(summary.get("total", 0))
-    avg = f"{summary['average_rating']:.2f}/5" if summary.get("average_rating") is not None else "N/A"
-    period_start = meta["cutoff"].strftime("%d %B %Y")
-    period_end = meta["generated"].strftime("%d %B %Y")
-    story = [Spacer(1, 50*mm)]
-    story.append(Paragraph("APP REVIEWS &amp; CUSTOMER EXPERIENCE", styles["BFTitle"]))
-    story.append(Paragraph("AUDIT &amp; OPPORTUNITY REPORT", styles["BFSubtitle"]))
-    story.append(Spacer(1, 3*mm))
-    story.append(Paragraph("Prepared by Brandfury", styles["BFBody"]))
-    story.append(Spacer(1, 3*mm))
-    cover_rows = [
-        [Paragraph("<b>Audit period</b>", styles["BFBody"]), Paragraph(f"{period_start} – {period_end} (UTC)", styles["BFBody"])],
-        [Paragraph("<b>Google Play package</b>", styles["BFBody"]), Paragraph(safe_text(meta.get("package_id")), styles["BFBody"])],
-        [Paragraph("<b>Review window</b>", styles["BFBody"]), Paragraph("Rolling 60 days", styles["BFBody"])],
-        [Paragraph("<b>Source scope</b>", styles["BFBody"]), Paragraph("Selected designated Google Play source markets; market-specific sample, not a worldwide language census.", styles["BFBody"])],
+    story.append(Spacer(1, 10*mm))
+    if BRAND_LOGO.exists():
+        story.append(RLImage(str(BRAND_LOGO), width=82*mm, height=21.4*mm, kind="proportional"))
+    else:
+        story.append(Paragraph("BRANDFURY", styles["BrandTitle"]))
+    story.append(Paragraph("GOOGLE PLAY REVIEW AUDIT", styles["Heading1"]))
+    story.append(Spacer(1, 8*mm))
+    story.append(Paragraph(f"<b>Application package:</b> {meta['package_id']}", styles["BodyUnicode"]))
+    story.append(Paragraph(f"<b>Audit window:</b> {meta['cutoff'].strftime('%d %b %Y')} – {meta['generated'].strftime('%d %b %Y')} (UTC)", styles["BodyUnicode"]))
+    story.append(Paragraph(f"<b>Language source markets:</b> {', '.join(f'{lang.upper()}={market.upper()}' for lang, market in meta['source_markets'].items())}", styles["BodyUnicode"]))
+    story.append(Paragraph(f"<b>Languages:</b> {', '.join(meta['languages'])}", styles["BodyUnicode"]))
+    story.append(Spacer(1, 12*mm))
+    story.append(Paragraph("Prepared for client review by Brandfury.", styles["Italic"]))
+    story.append(Spacer(1, 4*mm))
+    story.append(Paragraph('<link href="https://brandfurysolutions.blogspot.com/" color="#FF5A1F">brandfurysolutions.blogspot.com</link>  ·  <link href="mailto:Brandfury.agency@outlook.com" color="#FF5A1F">Brandfury.agency@outlook.com</link>  ·  <link href="https://wa.me/351928305852" color="#FF5A1F">WhatsApp +351 928 305 852</link>', styles["SmallUnicode"]))
+    story.append(PageBreak())
+
+    story.append(Paragraph("1. Executive summary", styles["Section"]))
+    avg = f"{summary['average_rating']:.2f}/5" if summary["average_rating"] is not None else "Not available"
+    story.append(Paragraph(
+        f"This audit contains <b>{summary['total']:,}</b> reviews collected within the rolling 60-day window. "
+        f"The average rating across collected reviews is <b>{avg}</b>. "
+        f"<b>{summary['negative_pct']:.1f}%</b> were classified as negative using star ratings, "
+        f"and developer response coverage was <b>{summary['response_pct']:.1f}%</b>.",
+        styles["BodyUnicode"]))
+    story.append(Spacer(1, 4*mm))
+    kpi_data = [
+        ["Total reviews", "Average rating", "1–2 star reviews", "Reply coverage"],
+        [f"{summary['total']:,}", avg, f"{summary['one_two']:,}", f"{summary['response_pct']:.1f}%"],
     ]
-    cover_table = Table(cover_rows, colWidths=[42*mm, 112*mm])
-    cover_table.setStyle(TableStyle([
-        ("LINEBELOW", (0,0), (-1,-1), .45, colors.HexColor("#d5dbe5")),
-        ("VALIGN", (0,0), (-1,-1), "TOP"),
-        ("LEFTPADDING", (0,0), (-1,-1), 2), ("RIGHTPADDING", (0,0), (-1,-1), 4),
+    table = Table(kpi_data, colWidths=[42*mm]*4)
+    table.setStyle(TableStyle([
+        ("BACKGROUND", (0,0), (-1,0), colors.HexColor("#eaf0ff")),
+        ("TEXTCOLOR", (0,0), (-1,0), colors.HexColor("#334155")),
+        ("FONTNAME", (0,0), (-1,-1), font_name),
+        ("FONTSIZE", (0,0), (-1,-1), 8),
+        ("GRID", (0,0), (-1,-1), .35, colors.HexColor("#cbd5e1")),
+        ("ALIGN", (0,0), (-1,-1), "CENTER"),
+        ("TOPPADDING", (0,0), (-1,-1), 8),
+        ("BOTTOMPADDING", (0,0), (-1,-1), 8),
+    ]))
+    story.append(table)
+    story.append(Spacer(1, 4*mm))
+    star_rows = [["Star rating", "Reviews", "% of total"]]
+    for star in range(1, 6):
+        count = summary["star_counts"].get(star, 0)
+        star_rows.append([f"{star} star", f"{count:,}", f"{(count / summary['total'] * 100) if summary['total'] else 0:.1f}%"])
+    star_rows.append(["Total", f"{summary['total']:,}", "100.0%" if summary["total"] else "0.0%"])
+    star_table = Table(star_rows, colWidths=[50*mm, 45*mm, 45*mm])
+    star_table.setStyle(TableStyle([
+        ("BACKGROUND", (0,0), (-1,0), colors.HexColor("#111A35")),
+        ("TEXTCOLOR", (0,0), (-1,0), colors.white),
+        ("TEXTCOLOR", (0,1), (-1,-1), colors.HexColor("#111A35")),
+        ("FONTNAME", (0,0), (-1,-1), font_name), ("FONTSIZE", (0,0), (-1,-1), 8),
+        ("GRID", (0,0), (-1,-1), .35, colors.HexColor("#cbd5e1")),
+        ("ALIGN", (1,0), (-1,-1), "CENTER"),
+        ("BACKGROUND", (0,-1), (-1,-1), colors.HexColor("#fff1eb")),
+        ("TOPPADDING", (0,0), (-1,-1), 5), ("BOTTOMPADDING", (0,0), (-1,-1), 5),
+    ]))
+    story.append(star_table)
+    story.append(Spacer(1, 3*mm))
+    story.append(Paragraph(
+        f"Developer replies: <b>{summary['responded']:,} ({summary['response_pct']:.1f}%)</b> · "
+        f"No recorded public developer reply: <b>{summary['unanswered']:,} ({summary['unanswered_pct']:.1f}%)</b>.",
+        styles["BodyUnicode"]))
+
+    story.append(Paragraph("2. Rating distribution", styles["Section"]))
+    rating_chart = make_chart_bytes(analysis["ratings"], "rating", "reviews", "Reviews by star rating")
+    story.append(RLImage(rating_chart, width=165*mm, height=76*mm))
+
+    story.append(Paragraph("3. Sentiment overview", styles["Section"]))
+    sentiment_chart = make_chart_bytes(analysis["sentiments"], "sentiment", "reviews", "Review sentiment", kind="pie")
+    story.append(RLImage(sentiment_chart, width=145*mm, height=70*mm))
+
+    story.append(Paragraph("4. Language performance", styles["Section"]))
+    market_rows = [["Language", "Source market", "Reviews", "Avg. rating", "Reply coverage"]]
+    for _, row in analysis["languages"].iterrows():
+        avg_market = f"{row['average_rating']:.2f}" if pd.notna(row["average_rating"]) else "N/A"
+        market_rows.append([str(row["language"]), str(row["source_markets"]), str(int(row["reviews"])),
+                            avg_market, f"{row['reply_coverage_pct']:.1f}%"])
+    if len(market_rows) == 1:
+        market_rows.append(["No language data", "", "", "", ""])
+    market_table = Table(market_rows, repeatRows=1, colWidths=[25*mm, 30*mm, 25*mm, 30*mm, 42*mm])
+    market_table.setStyle(TableStyle([
+        ("BACKGROUND", (0,0), (-1,0), colors.HexColor("#eaf0ff")),
+        ("FONTNAME", (0,0), (-1,-1), font_name), ("FONTSIZE", (0,0), (-1,-1), 7.5),
+        ("GRID", (0,0), (-1,-1), .35, colors.HexColor("#cbd5e1")),
+        ("VALIGN", (0,0), (-1,-1), "MIDDLE"),
         ("TOPPADDING", (0,0), (-1,-1), 6), ("BOTTOMPADDING", (0,0), (-1,-1), 6),
     ]))
-    story.append(cover_table)
-    story.append(Spacer(1, 5*mm))
-    story.append(Paragraph("Executive summary", styles["BFSection"]))
-    story.append(Paragraph(
-        f"This audit reviews <b>{total:,}</b> unique Google Play reviews published within the rolling 60-day window. "
-        f"The average rating in the collected sample is <b>{avg}</b>. "
-        f"A recorded public developer response was present on <b>{summary.get('responded',0):,}</b> reviews "
-        f"({summary.get('responded_pct',0):.1f}%), while <b>{summary.get('unanswered',0):,}</b> "
-        f"({summary.get('unanswered_pct',0):.1f}%) had no recorded response in the collected data.", styles["BFBody"]))
+    story.append(market_table)
 
-    def kpi_card(value, label, accent=False):
-        cell = Table([[Paragraph(str(value), styles["BFKPI"])], [Paragraph(label, styles["BFKPIlabel"])]],
-                      colWidths=[37*mm], rowHeights=[12*mm, 10*mm])
-        cell.setStyle(TableStyle([
-            ("BACKGROUND", (0,0), (-1,-1), colors.HexColor(PALE)),
-            ("LINEABOVE", (0,0), (-1,0), 2.5, colors.HexColor(ORANGE if accent else NAVY)),
-            ("LEFTPADDING", (0,0), (-1,-1), 3), ("RIGHTPADDING", (0,0), (-1,-1), 3),
-            ("TOPPADDING", (0,0), (-1,-1), 4), ("BOTTOMPADDING", (0,0), (-1,-1), 2),
-        ]))
-        return cell
-    kpis = Table([[
-        kpi_card(f"{total:,}", "Unique reviews"),
-        kpi_card(avg, "Average rating", True),
-        kpi_card(f"{summary.get('unanswered_pct',0):.1f}%", "No recorded reply"),
-        kpi_card(f"{len(locale_results)}", "Source streams", True),
-    ]], colWidths=[38.5*mm]*4)
-    kpis.setStyle(TableStyle([("VALIGN", (0,0), (-1,-1), "TOP"), ("LEFTPADDING", (0,0), (-1,-1), 1),
-                              ("RIGHTPADDING", (0,0), (-1,-1), 1)]))
-    story.append(kpis)
-    story.append(Spacer(1, 4*mm))
-
-    story.append(Paragraph("1. Key findings", styles["BFSection"]))
-    key_rows = [
-        ["Metric", "Result", "Share"],
-        ["Reviews with developer replies", f"{summary.get('responded',0):,}", f"{summary.get('responded_pct',0):.1f}%"],
-        ["Reviews without recorded replies", f"{summary.get('unanswered',0):,}", f"{summary.get('unanswered_pct',0):.1f}%"],
-        ["Negative reviews (1–2 stars)", f"{summary.get('one_two',0):,}", f"{(summary.get('one_two',0)/total*100 if total else 0):.1f}%"],
-    ]
-    kt = Table(key_rows, colWidths=[83*mm, 34*mm, 34*mm], repeatRows=1)
-    kt.setStyle(TableStyle([("BACKGROUND", (0,0), (-1,0), colors.HexColor(NAVY)),
-        ("TEXTCOLOR", (0,0), (-1,0), colors.white), ("FONTNAME", (0,0), (-1,-1), font_name),
-        ("FONTSIZE", (0,0), (-1,-1), 8), ("GRID", (0,0), (-1,-1), .35, colors.HexColor("#d5dbe5")),
-        ("ROWBACKGROUNDS", (0,1), (-1,-1), [colors.white, colors.HexColor(PALE)]),
-        ("ALIGN", (1,1), (-1,-1), "RIGHT"), ("TOPPADDING", (0,0), (-1,-1), 6),
-        ("BOTTOMPADDING", (0,0), (-1,-1), 6)]))
-    story.append(kt)
-
-    story.append(PageBreak())
-    story.append(Paragraph("2. Rating distribution", styles["BFSection"]))
-    rating_rows = [["Star rating", "Reviews", "% of sample"]]
-    for _, row in analysis["ratings"].iterrows():
-        rating_rows.append([f"{int(row['rating'])} star" if pd.notna(row['rating']) else "Unknown",
-                            f"{int(row['reviews']):,}", f"{float(row.get('share_pct',0)):.1f}%"])
-    rt = Table(rating_rows, colWidths=[55*mm, 45*mm, 45*mm], repeatRows=1)
-    rt.setStyle(TableStyle([("BACKGROUND", (0,0), (-1,0), colors.HexColor(NAVY)),
-        ("TEXTCOLOR", (0,0), (-1,0), colors.white), ("FONTNAME", (0,0), (-1,-1), font_name),
-        ("FONTSIZE", (0,0), (-1,-1), 8), ("GRID", (0,0), (-1,-1), .35, colors.HexColor("#d5dbe5")),
-        ("ROWBACKGROUNDS", (0,1), (-1,-1), [colors.white, colors.HexColor(PALE)]),
-        ("ALIGN", (1,1), (-1,-1), "RIGHT"), ("TOPPADDING", (0,0), (-1,-1), 5),
-        ("BOTTOMPADDING", (0,0), (-1,-1), 5)]))
-    story.append(rt)
-    story.append(Spacer(1, 3*mm))
-    story.append(RLImage(make_chart_bytes(analysis["ratings"], "rating", "reviews", "Review volume by star rating"), width=155*mm, height=65*mm))
-
-    story.append(Paragraph("3. Sentiment overview", styles["BFSection"]))
-    story.append(Paragraph("Sentiment is primarily inferred from star ratings: 1–2 stars = negative, 3 stars = neutral, and 4–5 stars = positive. This is a directional indicator, not a semantic assessment of every review.", styles["BFSmall"]))
-    if not analysis["sentiments"].empty:
-        story.append(RLImage(make_chart_bytes(analysis["sentiments"], "sentiment", "reviews", "Sentiment distribution", kind="pie"), width=125*mm, height=60*mm))
-
-    story.append(Paragraph("4. Language and source-market performance", styles["BFSection"]))
-    lang_rows = [["Language", "Source market(s)", "Reviews", "Avg. rating", "Reply %"]]
-    for _, row in analysis["languages"].iterrows():
-        av = f"{row['average_rating']:.2f}" if pd.notna(row["average_rating"]) else "N/A"
-        lang_rows.append([str(row["language"]).upper(), str(row["source_markets"]), f"{int(row['reviews']):,}", av, f"{row['reply_coverage_pct']:.1f}%"])
-    if len(lang_rows) == 1:
-        lang_rows.append(["No data", "", "0", "N/A", "N/A"])
-    lt = Table(lang_rows, colWidths=[20*mm, 40*mm, 25*mm, 30*mm, 30*mm], repeatRows=1)
-    lt.setStyle(TableStyle([("BACKGROUND", (0,0), (-1,0), colors.HexColor(NAVY)),
-        ("TEXTCOLOR", (0,0), (-1,0), colors.white), ("FONTNAME", (0,0), (-1,-1), font_name),
-        ("FONTSIZE", (0,0), (-1,-1), 7.2), ("GRID", (0,0), (-1,-1), .35, colors.HexColor("#d5dbe5")),
-        ("ROWBACKGROUNDS", (0,1), (-1,-1), [colors.white, colors.HexColor(PALE)]),
-        ("TOPPADDING", (0,0), (-1,-1), 5), ("BOTTOMPADDING", (0,0), (-1,-1), 5)]))
-    story.append(lt)
-
-    story.append(Paragraph("5. Recurring customer feedback themes", styles["BFSection"]))
-    story.append(Paragraph("Themes are identified using transparent keyword matching. A review may match more than one theme; theme totals therefore do not necessarily sum to the total review count.", styles["BFSmall"]))
+    story.append(Paragraph("5. Recurring feedback themes", styles["Section"]))
     if analysis["themes"].empty:
-        story.append(Paragraph("No recurring themes matched the current keyword rules.", styles["BFBody"]))
+        story.append(Paragraph("No recurring themes were identified by the configured keyword rules.", styles["BodyUnicode"]))
     else:
-        theme_rows = [["Theme", "Matching reviews"]] + [[str(r["theme"]), f"{int(r['reviews']):,}"] for _, r in analysis["themes"].head(15).iterrows()]
-        tt = Table(theme_rows, colWidths=[105*mm, 40*mm], repeatRows=1)
-        tt.setStyle(TableStyle([("BACKGROUND", (0,0), (-1,0), colors.HexColor(NAVY)),
-            ("TEXTCOLOR", (0,0), (-1,0), colors.white), ("FONTNAME", (0,0), (-1,-1), font_name),
-            ("FONTSIZE", (0,0), (-1,-1), 7.5), ("GRID", (0,0), (-1,-1), .35, colors.HexColor("#d5dbe5")),
-            ("ROWBACKGROUNDS", (0,1), (-1,-1), [colors.white, colors.HexColor(PALE)]),
-            ("TOPPADDING", (0,0), (-1,-1), 5), ("BOTTOMPADDING", (0,0), (-1,-1), 5)]))
-        story.append(tt)
+        for _, row in analysis["themes"].head(12).iterrows():
+            story.append(Paragraph(f"• {row['theme']}: {int(row['reviews'])} matching reviews", styles["BodyUnicode"]))
 
-    story.append(Paragraph("6. Negative feedback sample", styles["BFSection"]))
-    classified = analysis.get("classified", pd.DataFrame())
-    if not classified.empty:
-        negatives = classified[classified["sentiment"] == "Negative"].sort_values(["rating", "date_utc"], ascending=[True, False]).head(10)
-    else:
-        negatives = pd.DataFrame()
+    story.append(Paragraph("6. Developer response coverage", styles["Section"]))
+    story.append(Paragraph(
+        f"Developer responses were present on {summary['responded']:,} reviews; "
+        f"{summary['unanswered']:,} reviews had no recorded developer response.",
+        styles["BodyUnicode"]))
+
+    story.append(Paragraph("7. Representative negative reviews", styles["Section"]))
+    classified = analysis["classified"]
+    negatives = classified[classified["sentiment"] == "Negative"].sort_values(
+        ["rating", "date_utc"], ascending=[True, False]
+    ).head(12)
     if negatives.empty:
-        story.append(Paragraph("No negative reviews were available in the collected sample.", styles["BFBody"]))
+        story.append(Paragraph("No negative reviews were available in the collected dataset.", styles["BodyUnicode"]))
     else:
         for _, row in negatives.iterrows():
-            review = shape_text(row.get("review_text", ""))[:450]
-            review = review.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+            review_text = shape_text(row["review_text"])[:650]
             story.append(KeepTogether([
-                Paragraph(f"<b>{row.get('country','')} / {row.get('language','')} · {row.get('rating','')} stars · {format_date(row.get('date_utc'))}</b>", styles["BFSmall"]),
-                Paragraph(review or "(No review text supplied)", styles["BFBody"]), Spacer(1, 1.5*mm)]))
+                Paragraph(f"<b>{row['country']} / {row['language']} · {row['rating']} stars · {format_date(row['date_utc'])}</b>", styles["SmallUnicode"]),
+                Paragraph(escape(review_text), styles["BodyUnicode"]),
+                Spacer(1, 2*mm),
+            ]))
 
-    story.append(Paragraph("7. Developer response coverage", styles["BFSection"]))
-    story.append(Paragraph(
-        f"The collected records contain {summary.get('responded',0):,} reviews with a recorded developer response "
-        f"and {summary.get('unanswered',0):,} without one. The absence of a public reply in this dataset does not establish that the customer received no support through other channels; a reply also does not establish that the reported issue was resolved.", styles["BFBody"]))
-
-    story.append(Paragraph("8. Collection coverage and methodology", styles["BFSection"]))
-    status_rows = [["Source market", "Language", "Pages", "Reviews", "Collection status"]]
+    story.append(Paragraph("8. Collection coverage and methodology", styles["Section"]))
+    coverage_rows = [["Source market", "Language", "Pages", "Reviews", "Status"]]
     for item in locale_results:
-        status_rows.append([str(item.get("country", "")), str(item.get("language", "")),
-                            str(item.get("pages", 0)), str(item.get("reviews", 0)), str(item.get("status", "unknown"))])
-    if len(status_rows) == 1:
-        status_rows.append(["—", "—", "0", "0", "No collection results"])
-    stt = Table(status_rows, colWidths=[27*mm, 24*mm, 18*mm, 23*mm, 53*mm], repeatRows=1)
-    stt.setStyle(TableStyle([("BACKGROUND", (0,0), (-1,0), colors.HexColor(NAVY)),
-        ("TEXTCOLOR", (0,0), (-1,0), colors.white), ("FONTNAME", (0,0), (-1,-1), font_name),
-        ("FONTSIZE", (0,0), (-1,-1), 7), ("GRID", (0,0), (-1,-1), .35, colors.HexColor("#d5dbe5")),
-        ("VALIGN", (0,0), (-1,-1), "MIDDLE"), ("TOPPADDING", (0,0), (-1,-1), 5),
-        ("BOTTOMPADDING", (0,0), (-1,-1), 5)]))
-    story.append(stt)
-    cap_count = sum(1 for x in locale_results if x.get("status") == "page_limit_reached")
-    err_count = sum(1 for x in locale_results if x.get("status") in ("failed", "partial"))
+        coverage_rows.append([item["country"], item["language"], str(item["pages"]),
+                              str(item["reviews"]), item["status"]])
+    coverage = Table(coverage_rows, repeatRows=1, colWidths=[27*mm, 25*mm, 20*mm, 22*mm, 55*mm])
+    coverage.setStyle(TableStyle([
+        ("BACKGROUND", (0,0), (-1,0), colors.HexColor("#eaf0ff")),
+        ("FONTNAME", (0,0), (-1,-1), font_name), ("FONTSIZE", (0,0), (-1,-1), 7),
+        ("GRID", (0,0), (-1,-1), .35, colors.HexColor("#cbd5e1")),
+        ("VALIGN", (0,0), (-1,-1), "MIDDLE"),
+    ]))
+    story.append(coverage)
     story.append(Spacer(1, 3*mm))
     story.append(Paragraph(
-        f"Collection summary: {len(locale_results)} source streams; {cap_count} reached the configured 50-page limit; {err_count} had a collection error or partial result. A page-limit result is a coverage limitation, not proof that Google Play has no further reviews.", styles["BFSmall"]))
-    market_names = {"en": "English=US", "es": "Spanish=Spain", "de": "German=Germany", "ar": "Arabic=Egypt", "pt": "Portuguese=Portugal", "fr": "French=France"}
-    selected_market_text = ", ".join(market_names.get(code, code.upper()) for code in meta.get("languages", []))
-    story.append(Paragraph(
-        "Methodology: newest-first Google Play review retrieval, rolling 60-day cutoff, up to 50 pages per language stream, and global deduplication by review ID. "
-        f"Selected designated source markets: {selected_market_text}. "
-        "Results represent the selected source-market samples and are not worldwide language totals. Google Play availability, pagination, throttling and locale behavior may affect completeness. Sentiment and theme labels are analytical indicators and should be validated against the underlying review text.", styles["BFSmall"]))
-
-    story.append(Paragraph("9. Contact Brandfury", styles["BFSection"]))
-    contact = (f'<link href="mailto:{BRAND_EMAIL}" color="{ORANGE}">{BRAND_EMAIL}</link>  |  '
-               f'<link href="{BRAND_WHATSAPP}" color="{ORANGE}">WhatsApp</link>  |  '
-               f'<link href="{BRAND_WEBSITE}" color="{ORANGE}">Website</link>')
-    story.append(Paragraph(contact, styles["BFBody"]))
-    story.append(Paragraph("BRANDFURY · BEYOND REVIEWS. BEYOND REPLIES. BETTER CUSTOMER EXPERIENCES.", styles["BFSmall"]))
-
-    doc.build(story, onFirstPage=page_decor, onLaterPages=page_decor)
+        "Methodology: Reviews were requested newest-first from one designated Google Play source market per language "
+        "(English=US, Spanish=Spain, German=Germany, Arabic=Egypt, Portuguese=Portugal, French=France). "
+        "These are source-market samples and must not be described as a worldwide language census. "
+        "The audit window is the 60 days preceding collection. A maximum of 50 review-page requests "
+        "was permitted per language stream. Sentiment is primarily derived from star ratings. Feedback themes "
+        "are keyword-assisted indicators and should be interpreted as directional, not as verified root causes. "
+        "Google Play availability, pagination, throttling and locale coverage may affect completeness.",
+        styles["SmallUnicode"]))
+    def page_footer(canvas, document):
+        canvas.saveState()
+        canvas.setStrokeColor(colors.HexColor("#FF5A1F"))
+        canvas.setLineWidth(1.2)
+        canvas.line(17*mm, 14*mm, A4[0]-17*mm, 14*mm)
+        canvas.setFont(font_name, 7)
+        canvas.setFillColor(colors.HexColor("#475569"))
+        canvas.drawString(17*mm, 9*mm, "BRANDFURY  ·  Review Intelligence")
+        canvas.drawRightString(A4[0]-17*mm, 9*mm, f"Page {document.page}  ·  brandfurysolutions.blogspot.com")
+        canvas.linkURL("https://brandfurysolutions.blogspot.com/", (A4[0]-90*mm, 6*mm, A4[0]-17*mm, 12*mm), relative=0, thickness=0)
+        canvas.restoreState()
+    doc.build(story, onFirstPage=page_footer, onLaterPages=page_footer)
     output.seek(0)
-    return output.getvalue(), time.perf_counter() - started
-
+    return output.getvalue(), time.perf_counter() - start
 
 def make_excel(df, locale_results, analysis):
     out = io.BytesIO()
@@ -617,16 +546,20 @@ def make_excel(df, locale_results, analysis):
     for col in ["date_utc", "developer_reply_date_utc"]:
         if col in export_df:
             export_df[col] = export_df[col].astype(str)
-    summary = analysis.get("summary", {})
+    summary = analysis["summary"]
     summary_rows = [
-        ["Metric", "Value", "Share"],
-        ["Unique reviews", summary.get("total", 0), "100%"],
-        ["Average rating", summary.get("average_rating"), ""],
-        ["Reviews with developer replies", summary.get("responded", 0), f"{summary.get('responded_pct',0):.1f}%"],
-        ["Reviews without recorded replies", summary.get("unanswered", 0), f"{summary.get('unanswered_pct',0):.1f}%"],
+        ["Metric", "Value"],
+        ["Total unique reviews", summary["total"]],
+        ["Average rating", summary["average_rating"]],
+        ["Reviews with developer reply", summary["responded"]],
+        ["Reviews with developer reply (%)", summary["response_pct"]],
+        ["Reviews without recorded developer reply", summary["unanswered"]],
+        ["Reviews without recorded developer reply (%)", summary["unanswered_pct"]],
     ]
-    for _, row in analysis.get("ratings", pd.DataFrame()).iterrows():
-        summary_rows.append([f"{int(row['rating'])}-star reviews", int(row["reviews"]), f"{float(row.get('share_pct',0)):.1f}%"])
+    for star in range(1, 6):
+        count = summary["star_counts"].get(star, 0)
+        summary_rows.append([f"{star}-star reviews", count])
+        summary_rows.append([f"{star}-star reviews (%)", count / summary["total"] * 100 if summary["total"] else 0])
     with pd.ExcelWriter(out, engine="openpyxl") as writer:
         pd.DataFrame(summary_rows[1:], columns=summary_rows[0]).to_excel(writer, sheet_name="Executive summary", index=False)
         export_df.to_excel(writer, sheet_name="Reviews", index=False)
@@ -638,20 +571,6 @@ def make_excel(df, locale_results, analysis):
         analysis["themes"].to_excel(writer, sheet_name="Themes", index=False)
     out.seek(0)
     return out.getvalue()
-
-
-def normalise_locale_results(results):
-    """One status row per country/language pair; prefer the most informative result."""
-    rank = {"failed": 0, "partial": 1, "no_reviews": 2, "complete": 3, "page_limit_reached": 4}
-    unique = {}
-    for item in results:
-        key = (str(item.get("country", "")).upper(), str(item.get("language", "")).lower())
-        old = unique.get(key)
-        score = (rank.get(item.get("status"), -1), int(item.get("pages", 0)), int(item.get("reviews", 0)))
-        old_score = (rank.get(old.get("status"), -1), int(old.get("pages", 0)), int(old.get("reviews", 0))) if old else None
-        if old is None or score > old_score:
-            unique[key] = dict(item)
-    return sorted(unique.values(), key=lambda x: (x["country"], x["language"]))
 
 # --------------------------- Sidebar inputs --------------------------------
 with st.sidebar:
@@ -665,7 +584,7 @@ with st.sidebar:
         )
         submitted = st.form_submit_button("Start audit", type="primary", use_container_width=True)
     st.caption("Collection is language-first: one designated source market per selected language.")
-    st.caption("Source markets: English–US · Spanish–Spain · German–Germany · Arabic–Egypt · Portuguese–Portugal · French–France")
+    st.caption("Source markets: English–US · Spanish–Spain · German–Germany only · Arabic–Egypt · Portuguese–Portugal · French–France")
     st.caption("Fixed audit window: 60 days · Maximum: 50 pages per language stream")
     st.caption("Important: these are source-market samples, not a worldwide census of each language.")
     st.divider()
@@ -708,7 +627,7 @@ if submitted:
                 collected.extend(rows)
                 locale_results.append(result)
                 if result["status"] in ("failed", "partial", "page_limit_reached"):
-                    detail_box.warning(f"{country.upper()} / {language}: {result['status']} — {result.get('error', 'Review page limit reached; results may be incomplete.')}")
+                    detail_box.warning(f"{country.upper()} / {language}: {result['status']} — {result.get('error') or ('50-page cap reached; results may be incomplete.' if result['status'] == 'page_limit_reached' else result['status'])}")
                 else:
                     detail_box.success(f"{country.upper()} / {language}: {result['reviews']} reviews · {result['pages']} pages · {result['status']}")
             except Exception as exc:
@@ -719,7 +638,6 @@ if submitted:
             completed += 1
             progress.progress(completed / total_locales, text=f"Completed {completed}/{total_locales} locales")
         collection_seconds = time.perf_counter() - started
-        locale_results = normalise_locale_results(locale_results)
         raw_locale_review_count = len(collected)
         df = pd.DataFrame(collected)
         if not df.empty:
@@ -786,7 +704,7 @@ locale_results = st.session_state.locale_results
 
 nav = st.sidebar.radio(
     "Audit sections",
-    ["Executive overview", "Language performance", "Rating distribution",
+    ["Executive overview", "Market performance", "Rating distribution",
      "Sentiment analysis", "Negative feedback", "Recurring themes",
      "Developer responses", "Collection status", "Export centre"],
     key="navigation",
@@ -802,19 +720,20 @@ if nav == "Executive overview":
     c.metric("1–2 star reviews", f"{summary['one_two']:,}")
     d.metric("Developer reply coverage", f"{summary['response_pct']:.1f}%")
     e, f, g = st.columns(3)
-    e.metric("Reviews with developer replies", f"{summary['responded']:,}", f"{summary['responded_pct']:.1f}% of reviews")
-    f.metric("Reviews without recorded replies", f"{summary['unanswered']:,}", f"{summary['unanswered_pct']:.1f}% of reviews")
-    g.metric("Negative reviews (1–2 stars)", f"{summary['one_two']:,}", f"{summary['one_two'] / summary['total'] * 100:.1f}%" if summary['total'] else "0%")
-    st.markdown("#### Rating breakdown")
-    rating_display = analysis["ratings"].copy()
-    rating_display["rating"] = rating_display["rating"].map(lambda value: f"{int(value)} star" if pd.notna(value) else "Unknown")
-    rating_display["share_pct"] = rating_display["share_pct"].map(lambda value: f"{value:.1f}%")
-    st.dataframe(rating_display.rename(columns={"rating": "Rating", "reviews": "Reviews", "share_pct": "Share of total"}), use_container_width=True, hide_index=True)
-    st.markdown("#### Sentiment indicators")
-    s1, s2, s3 = st.columns(3)
-    s1.metric("Negative", f"{summary['negative_pct']:.1f}%")
-    s2.metric("Positive", f"{summary['positive_pct']:.1f}%")
-    s3.metric("Neutral", f"{summary['neutral_pct']:.1f}%")
+    e.metric("With developer reply", f"{summary['responded']:,}", f"{summary['response_pct']:.1f}%")
+    f.metric("Without recorded reply", f"{summary['unanswered']:,}", f"{summary['unanswered_pct']:.1f}%")
+    g.metric("Negative reviews", f"{summary['one_two']:,}")
+    st.markdown("#### Star-rating distribution")
+    star_cols = st.columns(5)
+    for index, star in enumerate(range(1, 6)):
+        count = summary["star_counts"][star]
+        pct = count / summary["total"] * 100 if summary["total"] else 0
+        star_cols[index].metric(f"{star} star", f"{count:,}", f"{pct:.1f}%")
+    st.markdown("#### Sentiment overview")
+    e, f, g = st.columns(3)
+    e.metric("Negative", f"{summary['negative_pct']:.1f}%")
+    f.metric("Positive", f"{summary['positive_pct']:.1f}%")
+    g.metric("Neutral", f"{summary['neutral_pct']:.1f}%")
     st.markdown("#### Audit coverage")
     st.dataframe(pd.DataFrame(locale_results), use_container_width=True, hide_index=True)
     if meta.get("duplicate_overlap", 0):
@@ -836,8 +755,8 @@ if nav == "Executive overview":
     else:
         st.warning("The PDF is not ready. Open Export centre and select Generate / refresh PDF.")
 
-elif nav == "Language performance":
-    st.subheader("Language performance")
+elif nav == "Market performance":
+    st.subheader("Market / language performance")
     st.caption("Each language is collected from its designated source market; this is not a worldwide language census.")
     st.dataframe(analysis["languages"], use_container_width=True, hide_index=True)
     if not analysis["languages"].empty:
@@ -888,17 +807,13 @@ elif nav == "Developer responses":
 elif nav == "Collection status":
     st.subheader("Collection status")
     st.dataframe(pd.DataFrame(locale_results), use_container_width=True, hide_index=True)
-    limited = [x for x in locale_results if x["status"] == "page_limit_reached"]
-    errors = [x for x in locale_results if x["status"] in ("failed", "partial")]
-    no_reviews = [x for x in locale_results if x["status"] == "no_reviews"]
-    if limited:
-        st.warning(f"{len(limited)} source stream(s) reached the 50-page cap. This is a collection limit, not a failed request; additional reviews may exist beyond the cap.")
-    if errors:
-        st.error(f"{len(errors)} source stream(s) had a collection error or partial result. Check the error details above.")
-    if no_reviews:
-        st.info(f"{len(no_reviews)} source stream(s) returned no in-window reviews.")
-    if not limited and not errors and not no_reviews:
-        st.success("All source streams completed before reaching the page cap.")
+    failed = [x for x in locale_results if x["status"] in ("failed", "partial", "page_limit_reached")]
+    if failed:
+        st.warning(f"{len(failed)} locale(s) failed, were partial, or reached the 50-page cap. Review the status and error columns before presenting the audit.")
+    elif any(x["status"] == "cutoff_reached" for x in locale_results):
+        st.success("The 60-day boundary was reached in one or more streams. Those streams stopped as intended.")
+    else:
+        st.success("All selected streams completed or exhausted their available source reviews without a reported error.")
 
 elif nav == "Export centre":
     st.subheader("Export centre")
@@ -959,4 +874,6 @@ elif nav == "Export centre":
                 )
 
 st.divider()
+st.markdown("---")
+st.markdown('<small>Brandfury · <a href="https://brandfurysolutions.blogspot.com/">Website</a> · <a href="mailto:Brandfury.agency@outlook.com">Brandfury.agency@outlook.com</a> · <a href="https://wa.me/351928305852">WhatsApp +351 928 305 852</a></small>', unsafe_allow_html=True)
 st.caption("Brandfury Review Intelligence · Temporary in-session audit · No permanent review database")
