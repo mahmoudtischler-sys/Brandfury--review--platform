@@ -44,6 +44,16 @@ LANGUAGES = {
     "Portuguese": "pt",
     "French": "fr",
 }
+# One explicit source market per language. Google Play review retrieval is
+# market-dependent, so these are source-market samples, not a worldwide census.
+LANGUAGE_SOURCE_MARKETS = {
+    "en": "us",
+    "es": "es",
+    "de": "de",
+    "ar": "eg",
+    "pt": "pt",
+    "fr": "fr",
+}
 AUDIT_DAYS = 60
 MAX_PAGES_PER_LOCALE = 50
 PAGE_SIZE = 100
@@ -235,8 +245,8 @@ def classify_review(row):
 def build_analysis(df):
     start = time.perf_counter()
     if df.empty:
-        result = {"summary": {}, "markets": pd.DataFrame(), "ratings": pd.DataFrame(),
-                  "sentiments": pd.DataFrame(), "themes": pd.DataFrame()}
+        result = {"summary": {}, "markets": pd.DataFrame(), "languages": pd.DataFrame(),
+                  "ratings": pd.DataFrame(), "sentiments": pd.DataFrame(), "themes": pd.DataFrame()}
         return result, time.perf_counter() - start
     work = df.copy()
     classified = work.apply(classify_review, axis=1)
@@ -264,11 +274,18 @@ def build_analysis(df):
         developer_replies=("has_developer_reply", "sum"),
     ).reset_index()
     markets["reply_coverage_pct"] = markets["developer_replies"] / markets["reviews"] * 100
+    languages = work.groupby("language", dropna=False).agg(
+        reviews=("review_id", "count"),
+        average_rating=("rating", "mean"),
+        developer_replies=("has_developer_reply", "sum"),
+        source_markets=("country", lambda values: ", ".join(sorted(set(values.dropna().astype(str))))),
+    ).reset_index()
+    languages["reply_coverage_pct"] = languages["developer_replies"] / languages["reviews"] * 100
     theme_counter = Counter()
     for values in work["themes"]:
         theme_counter.update(values)
     themes = pd.DataFrame(theme_counter.most_common(), columns=["theme", "reviews"])
-    result = {"summary": summary, "markets": markets, "ratings": ratings,
+    result = {"summary": summary, "markets": markets, "languages": languages, "ratings": ratings,
               "sentiments": sentiments, "themes": themes, "classified": work}
     return result, time.perf_counter() - start
 
@@ -348,7 +365,7 @@ def generate_pdf(meta, analysis, locale_results):
     story.append(Spacer(1, 8*mm))
     story.append(Paragraph(f"<b>Application package:</b> {meta['package_id']}", styles["BodyUnicode"]))
     story.append(Paragraph(f"<b>Audit window:</b> {meta['cutoff'].strftime('%d %b %Y')} – {meta['generated'].strftime('%d %b %Y')} (UTC)", styles["BodyUnicode"]))
-    story.append(Paragraph(f"<b>Markets requested:</b> {', '.join(meta['countries'])}", styles["BodyUnicode"]))
+    story.append(Paragraph(f"<b>Language source markets:</b> {', '.join(f'{lang.upper()}={market.upper()}' for lang, market in meta['source_markets'].items())}", styles["BodyUnicode"]))
     story.append(Paragraph(f"<b>Languages:</b> {', '.join(meta['languages'])}", styles["BodyUnicode"]))
     story.append(Spacer(1, 12*mm))
     story.append(Paragraph("Prepared for client review by Brandfury.", styles["Italic"]))
@@ -388,15 +405,15 @@ def generate_pdf(meta, analysis, locale_results):
     sentiment_chart = make_chart_bytes(analysis["sentiments"], "sentiment", "reviews", "Review sentiment", kind="pie")
     story.append(RLImage(sentiment_chart, width=145*mm, height=70*mm))
 
-    story.append(Paragraph("4. Market performance", styles["Section"]))
-    market_rows = [["Country", "Language", "Reviews", "Avg. rating", "Reply coverage"]]
-    for _, row in analysis["markets"].iterrows():
+    story.append(Paragraph("4. Language performance", styles["Section"]))
+    market_rows = [["Language", "Source market", "Reviews", "Avg. rating", "Reply coverage"]]
+    for _, row in analysis["languages"].iterrows():
         avg_market = f"{row['average_rating']:.2f}" if pd.notna(row["average_rating"]) else "N/A"
-        market_rows.append([str(row["country"]), str(row["language"]), str(int(row["reviews"])),
+        market_rows.append([str(row["language"]), str(row["source_markets"]), str(int(row["reviews"])),
                             avg_market, f"{row['reply_coverage_pct']:.1f}%"])
     if len(market_rows) == 1:
-        market_rows.append(["No market data", "", "", "", ""])
-    market_table = Table(market_rows, repeatRows=1, colWidths=[27*mm, 25*mm, 25*mm, 30*mm, 42*mm])
+        market_rows.append(["No language data", "", "", "", ""])
+    market_table = Table(market_rows, repeatRows=1, colWidths=[25*mm, 30*mm, 25*mm, 30*mm, 42*mm])
     market_table.setStyle(TableStyle([
         ("BACKGROUND", (0,0), (-1,0), colors.HexColor("#eaf0ff")),
         ("FONTNAME", (0,0), (-1,-1), font_name), ("FONTSIZE", (0,0), (-1,-1), 7.5),
@@ -436,7 +453,7 @@ def generate_pdf(meta, analysis, locale_results):
             ]))
 
     story.append(Paragraph("8. Collection coverage and methodology", styles["Section"]))
-    coverage_rows = [["Country", "Language", "Pages", "Reviews", "Status"]]
+    coverage_rows = [["Source market", "Language", "Pages", "Reviews", "Status"]]
     for item in locale_results:
         coverage_rows.append([item["country"], item["language"], str(item["pages"]),
                               str(item["reviews"]), item["status"]])
@@ -450,9 +467,11 @@ def generate_pdf(meta, analysis, locale_results):
     story.append(coverage)
     story.append(Spacer(1, 3*mm))
     story.append(Paragraph(
-        "Methodology: Reviews were requested newest-first for the selected country/language locales. "
+        "Methodology: Reviews were requested newest-first from one designated Google Play source market per language "
+        "(English=US, Spanish=Spain, German=Germany, Arabic=Egypt, Portuguese=Portugal, French=France). "
+        "These are source-market samples and must not be described as a worldwide language census. "
         "The audit window is the 60 days preceding collection. A maximum of 50 review-page requests "
-        "was permitted per locale. Sentiment is primarily derived from star ratings. Feedback themes "
+        "was permitted per language stream. Sentiment is primarily derived from star ratings. Feedback themes "
         "are keyword-assisted indicators and should be interpreted as directional, not as verified root causes. "
         "Google Play availability, pagination, throttling and locale coverage may affect completeness.",
         styles["SmallUnicode"]))
@@ -469,7 +488,8 @@ def make_excel(df, locale_results, analysis):
     with pd.ExcelWriter(out, engine="openpyxl") as writer:
         export_df.to_excel(writer, sheet_name="Reviews", index=False)
         pd.DataFrame(locale_results).to_excel(writer, sheet_name="Collection", index=False)
-        analysis["markets"].to_excel(writer, sheet_name="Markets", index=False)
+        analysis["languages"].to_excel(writer, sheet_name="Languages", index=False)
+        analysis["markets"].to_excel(writer, sheet_name="Source markets", index=False)
         analysis["ratings"].to_excel(writer, sheet_name="Ratings", index=False)
         analysis["sentiments"].to_excel(writer, sheet_name="Sentiment", index=False)
         analysis["themes"].to_excel(writer, sheet_name="Themes", index=False)
@@ -481,30 +501,24 @@ with st.sidebar:
     st.header("New audit")
     with st.form("audit_setup", clear_on_submit=False):
         package_id = st.text_input("Google Play package ID", placeholder="com.example.app")
-        countries_raw = st.text_input("Country codes", value="us,de,fr", help="Comma-separated ISO country codes, e.g. us,de,fr")
         selected_language_names = st.multiselect(
-            "Languages",
+            "Languages to audit",
             options=list(LANGUAGES.keys()),
-            default=["English", "German", "French"],
+            default=list(LANGUAGES.keys()),
         )
         submitted = st.form_submit_button("Start audit", type="primary", use_container_width=True)
-    st.caption("Fixed audit window: 60 days")
-    st.caption("Maximum: 50 pages per country/language")
-    st.caption("Languages: en · es · de · ar · pt · fr")
+    st.caption("Collection is language-first: one designated source market per selected language.")
+    st.caption("Source markets: English–US · Spanish–Spain · German–Germany · Arabic–Egypt · Portuguese–Portugal · French–France")
+    st.caption("Fixed audit window: 60 days · Maximum: 50 pages per language stream")
+    st.caption("Important: these are source-market samples, not a worldwide census of each language.")
     st.divider()
     st.warning("Temporary session only. Download your results before refreshing or closing this page.")
 
 if submitted:
     clean_package = package_id.strip()
-    countries = list(dict.fromkeys(
-        c.strip().lower() for c in countries_raw.split(",")
-        if re.fullmatch(r"[a-zA-Z]{2}", c.strip())
-    ))
     languages = [LANGUAGES[name] for name in selected_language_names]
     if not clean_package or not re.fullmatch(r"[A-Za-z0-9._-]+", clean_package):
         st.error("Enter a valid Google Play package ID.")
-    elif not countries:
-        st.error("Enter at least one valid two-letter country code.")
     elif not languages:
         st.error("Select at least one language.")
     else:
@@ -515,7 +529,8 @@ if submitted:
         st.session_state.audit_running = True
         generated = utc_now()
         cutoff = generated - timedelta(days=AUDIT_DAYS)
-        total_locales = len(countries) * len(languages)
+        locale_plan = [(LANGUAGE_SOURCE_MARKETS[language], language) for language in languages]
+        total_locales = len(locale_plan)
         collected = []
         locale_results = []
         progress = st.progress(0, text="Preparing collection…")
@@ -523,31 +538,31 @@ if submitted:
         detail_box = st.empty()
         completed = 0
         started = time.perf_counter()
-        for country in countries:
-            for language in languages:
-                status_box.info(f"Collecting {country.upper()} · {language} ({completed + 1}/{total_locales})")
-                current_progress = st.progress(0, text=f"{country.upper()} / {language}: starting")
-                def update_locale(pages, count, status):
-                    current_progress.progress(
-                        min(pages / MAX_PAGES_PER_LOCALE, 1.0),
-                        text=f"{country.upper()} / {language}: page {pages}/{MAX_PAGES_PER_LOCALE} · {count} in-window reviews"
-                    )
-                try:
-                    rows, result = collect_locale(clean_package, country, language, cutoff, update_locale)
-                    collected.extend(rows)
-                    locale_results.append(result)
-                    if result["status"] in ("failed", "partial"):
-                        detail_box.warning(f"{country.upper()} / {language}: {result['status']} — {result['error']}")
-                    else:
-                        detail_box.success(f"{country.upper()} / {language}: {result['reviews']} reviews · {result['pages']} pages · {result['status']}")
-                except Exception as exc:
-                    locale_results.append({
-                        "country": country.upper(), "language": language, "pages": 0,
-                        "reviews": 0, "status": "failed", "error": f"{type(exc).__name__}: {exc}"
-                    })
-                completed += 1
-                progress.progress(completed / total_locales, text=f"Completed {completed}/{total_locales} locales")
+        for country, language in locale_plan:
+            status_box.info(f"Collecting {country.upper()} · {language} ({completed + 1}/{total_locales})")
+            current_progress = st.progress(0, text=f"{country.upper()} / {language}: starting")
+            def update_locale(pages, count, status):
+                current_progress.progress(
+                    min(pages / MAX_PAGES_PER_LOCALE, 1.0),
+                    text=f"{country.upper()} / {language}: page {pages}/{MAX_PAGES_PER_LOCALE} · {count} in-window reviews"
+                )
+            try:
+                rows, result = collect_locale(clean_package, country, language, cutoff, update_locale)
+                collected.extend(rows)
+                locale_results.append(result)
+                if result["status"] in ("failed", "partial", "page_limit_reached"):
+                    detail_box.warning(f"{country.upper()} / {language}: {result['status']} — {result.get('error', 'Review page limit reached; results may be incomplete.')}")
+                else:
+                    detail_box.success(f"{country.upper()} / {language}: {result['reviews']} reviews · {result['pages']} pages · {result['status']}")
+            except Exception as exc:
+                locale_results.append({
+                    "country": country.upper(), "language": language, "pages": 0,
+                    "reviews": 0, "status": "failed", "error": f"{type(exc).__name__}: {exc}"
+                })
+            completed += 1
+            progress.progress(completed / total_locales, text=f"Completed {completed}/{total_locales} locales")
         collection_seconds = time.perf_counter() - started
+        raw_locale_review_count = len(collected)
         df = pd.DataFrame(collected)
         if not df.empty:
             df = df.drop_duplicates(subset=["review_id"]).reset_index(drop=True)
@@ -557,8 +572,12 @@ if submitted:
         st.session_state.audit_df = df
         st.session_state.audit_meta = {
             "package_id": clean_package,
-            "countries": [c.upper() for c in countries],
+            "countries": sorted({LANGUAGE_SOURCE_MARKETS[language].upper() for language in languages}),
+            "source_markets": {language: LANGUAGE_SOURCE_MARKETS[language] for language in languages},
             "languages": languages,
+            "locale_combinations": len(locale_plan),
+            "raw_locale_reviews": raw_locale_review_count,
+            "duplicate_overlap": max(0, raw_locale_review_count - len(df)),
             "cutoff": cutoff,
             "generated": generated,
             "collection_seconds": collection_seconds,
@@ -572,6 +591,16 @@ if submitted:
             "collection_seconds": collection_seconds,
             "analysis_seconds": analysis_seconds,
         }
+        # Prepare the PDF once at the end of collection so the download is
+        # immediately available on the Executive overview; do not recollect data.
+        if not df.empty:
+            try:
+                pdf_bytes, pdf_seconds = generate_pdf(st.session_state.audit_meta, analysis, locale_results)
+                st.session_state.pdf_bytes = pdf_bytes
+                st.session_state.timings["pdf_seconds"] = pdf_seconds
+            except Exception as pdf_exc:
+                st.session_state.pdf_bytes = None
+                st.session_state.last_error = f"PDF generation failed: {type(pdf_exc).__name__}: {pdf_exc}"
         st.session_state.audit_running = False
         progress.empty()
         status_box.success(f"Collection finished. {len(df):,} unique in-window reviews collected.")
@@ -585,8 +614,9 @@ if st.session_state.audit_df is None:
     **What this tool produces**
     - 60-day Google Play review audit
     - Six supported languages
-    - Up to 50 review pages per country/language
-    - Market, rating, sentiment and feedback analysis
+    - Up to 50 review pages per selected language stream
+    - Language, rating, sentiment and feedback analysis
+    - One clearly disclosed Google Play source market per language
     - Client-ready PDF, Excel and CSV exports
     """)
     st.stop()
@@ -598,7 +628,7 @@ locale_results = st.session_state.locale_results
 
 nav = st.sidebar.radio(
     "Audit sections",
-    ["Executive overview", "Market performance", "Rating distribution",
+    ["Executive overview", "Language performance", "Rating distribution",
      "Sentiment analysis", "Negative feedback", "Recurring themes",
      "Developer responses", "Collection status", "Export centre"],
     key="navigation",
@@ -619,15 +649,31 @@ if nav == "Executive overview":
     g.metric("Neutral", f"{summary['neutral_pct']:.1f}%")
     st.markdown("#### Audit coverage")
     st.dataframe(pd.DataFrame(locale_results), use_container_width=True, hide_index=True)
+    if meta.get("duplicate_overlap", 0):
+        st.info(f"The six language streams returned {meta['raw_locale_reviews']:,} rows; {meta['duplicate_overlap']:,} repeated review IDs were removed, leaving {summary['total']:,} unique reviews. Each stream uses one disclosed source market; results are not worldwide language totals.")
     st.caption(f"Collection: {st.session_state.timings.get('collection_seconds', 0):.1f}s · Analysis: {st.session_state.timings.get('analysis_seconds', 0):.2f}s")
+    if st.session_state.last_error:
+        st.error(st.session_state.last_error)
+    if st.session_state.pdf_bytes:
+        st.download_button(
+            "Download client-ready PDF audit",
+            data=st.session_state.pdf_bytes,
+            file_name=f"brandfury_audit_{meta['package_id']}_{st.session_state.audit_id}.pdf",
+            mime="application/pdf",
+            key="download_pdf_overview",
+            type="primary",
+            use_container_width=True,
+        )
+        st.caption(f"PDF prepared in {st.session_state.timings.get('pdf_seconds', 0):.2f}s. You can also find it in Export centre.")
+    else:
+        st.warning("The PDF is not ready. Open Export centre and select Generate / refresh PDF.")
 
-elif nav == "Market performance":
-    st.subheader("Market performance")
-    st.dataframe(analysis["markets"], use_container_width=True, hide_index=True)
-    if not analysis["markets"].empty:
-        chart_df = analysis["markets"].copy()
-        chart_df["market"] = chart_df["country"] + " / " + chart_df["language"]
-        st.image(make_chart_bytes(chart_df, "market", "reviews", "Reviews by market"), width="stretch")
+elif nav == "Language performance":
+    st.subheader("Language performance")
+    st.caption("Each language is collected from its designated source market; this is not a worldwide language census.")
+    st.dataframe(analysis["languages"], use_container_width=True, hide_index=True)
+    if not analysis["languages"].empty:
+        st.image(make_chart_bytes(analysis["languages"], "language", "reviews", "Reviews by language"), width="stretch")
 
 elif nav == "Rating distribution":
     st.subheader("Rating distribution")
@@ -668,7 +714,7 @@ elif nav == "Developer responses":
     a.metric("With response", f"{summary['responded']:,}")
     b.metric("Without response", f"{summary['unanswered']:,}")
     c.metric("Coverage", f"{summary['response_pct']:.1f}%")
-    st.dataframe(analysis["markets"][["country", "language", "reviews", "developer_replies", "reply_coverage_pct"]],
+    st.dataframe(analysis["languages"][["language", "source_markets", "reviews", "developer_replies", "reply_coverage_pct"]],
                  use_container_width=True, hide_index=True)
 
 elif nav == "Collection status":
