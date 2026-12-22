@@ -59,17 +59,11 @@ LANGUAGE_SOURCE_MARKETS = {
 AUDIT_DAYS = 60
 MAX_PAGES_PER_LOCALE = 50
 PAGE_SIZE = 100
-APP_VERSION = "1.2.3"
+APP_VERSION = "1.2.2"
 BRAND_EMAIL = "Brandfury.agency@outlook.com"
 BRAND_WEBSITE = "https://brandfurysolutions.blogspot.com/"
 BRAND_WHATSAPP = "https://wa.me/351928305852"
-_APP_DIR = Path(__file__).parent
-_LOGO_CANDIDATES = [
-    _APP_DIR / "assets" / "Brandfury Logo.png",
-    _APP_DIR / "brandfury-logo.png",
-    _APP_DIR / "Brandfury Logo.png",
-]
-BRAND_LOGO_PATH = str(next((p for p in _LOGO_CANDIDATES if p.exists()), _LOGO_CANDIDATES[0]))
+BRAND_LOGO_PATH = str(Path(__file__).parent / "assets" / "Brandfury Logo.png")
 NAVY = "#111827"
 ORANGE = "#ff5a00"
 PALE = "#f3f4f6"
@@ -132,13 +126,6 @@ def normalise_review(raw, country, language):
     else:
         at = None
     reply_at = raw.get("repliedAt")
-    if isinstance(reply_at, pd.Timestamp):
-        reply_at = reply_at.to_pydatetime()
-    if isinstance(reply_at, str) and reply_at.strip():
-        try:
-            reply_at = datetime.fromisoformat(reply_at.replace("Z", "+00:00"))
-        except ValueError:
-            reply_at = None
     if isinstance(reply_at, datetime):
         if reply_at.tzinfo is None:
             reply_at = reply_at.replace(tzinfo=timezone.utc)
@@ -161,23 +148,12 @@ def normalise_review(raw, country, language):
         "reviewer": safe_text(raw.get("userName")),
         "developer_reply": safe_text(raw.get("replyContent")),
         "developer_reply_date_utc": reply_at,
-        # Some Play records contain a reply timestamp even when reply text is blank.
-        "has_developer_reply": bool(safe_text(raw.get("replyContent"))) or reply_at is not None,
+        "has_developer_reply": bool(safe_text(raw.get("replyContent"))),
         "app_version": safe_text(raw.get("reviewCreatedVersion")),
     }
 
-def collect_locale(package_id, country, language, cutoff, progress_callback=None, audit_as_of=None):
-    """Collect newest-first Google Play pages inside a fixed UTC audit window."""
-    audit_as_of = audit_as_of or utc_now()
-    if cutoff.tzinfo is None:
-        cutoff = cutoff.replace(tzinfo=timezone.utc)
-    else:
-        cutoff = cutoff.astimezone(timezone.utc)
-    if audit_as_of.tzinfo is None:
-        audit_as_of = audit_as_of.replace(tzinfo=timezone.utc)
-    else:
-        audit_as_of = audit_as_of.astimezone(timezone.utc)
-
+def collect_locale(package_id, country, language, cutoff, progress_callback=None):
+    """Collect at most 50 API pages, each requested as a 100-review page."""
     token = None
     seen = set()
     rows = []
@@ -185,18 +161,16 @@ def collect_locale(package_id, country, language, cutoff, progress_callback=None
     status = "complete"
     error = ""
     old_page_seen = False
-    source_exhausted = False
     oldest_seen = None
     newest_seen = None
     older_boundary_count = 0
-    future_boundary_count = 0
 
     while pages < MAX_PAGES_PER_LOCALE:
         attempt = 0
         batch = None
         while attempt < 3:
             try:
-                batch, next_token = gp_reviews(
+                batch, token = gp_reviews(
                     package_id,
                     lang=language,
                     country=country.lower(),
@@ -204,7 +178,6 @@ def collect_locale(package_id, country, language, cutoff, progress_callback=None
                     count=PAGE_SIZE,
                     continuation_token=token,
                 )
-                token = next_token
                 break
             except Exception as exc:
                 attempt += 1
@@ -218,7 +191,6 @@ def collect_locale(package_id, country, language, cutoff, progress_callback=None
             break
         pages += 1
         if not batch:
-            source_exhausted = True
             break
 
         page_old_count = 0
@@ -228,16 +200,13 @@ def collect_locale(package_id, country, language, cutoff, progress_callback=None
             if rid in seen:
                 continue
             seen.add(rid)
-            review_date = row["date_utc"]
-            if review_date is None:
+            if row["date_utc"] is None:
                 continue
+            review_date = row["date_utc"]
             if newest_seen is None or review_date > newest_seen:
                 newest_seen = review_date
             if oldest_seen is None or review_date < oldest_seen:
                 oldest_seen = review_date
-            if review_date > audit_as_of:
-                future_boundary_count += 1
-                continue
             if review_date < cutoff:
                 page_old_count += 1
                 older_boundary_count += 1
@@ -247,13 +216,15 @@ def collect_locale(package_id, country, language, cutoff, progress_callback=None
         if progress_callback:
             progress_callback(pages, len(rows), status)
 
-        # The source is requested newest-first. Once older-than-window records
-        # appear, all eligible records on that boundary page have been retained.
+        # Google returns newest-first. Once the page contains older reviews,
+        # subsequent pages should not be needed for a rolling-window audit.
         if page_old_count:
+            # The page contains reviews older than the rolling window. Since
+            # retrieval is newest-first, all eligible reviews on this boundary
+            # page have already been retained; stop without calling this a failure.
             old_page_seen = True
             break
         if token is None:
-            source_exhausted = True
             break
         time.sleep(0.15)
 
@@ -263,10 +234,8 @@ def collect_locale(package_id, country, language, cutoff, progress_callback=None
         status = "cutoff_reached"
     elif pages >= MAX_PAGES_PER_LOCALE and token is not None:
         status = "page_limit_reached"
-    elif not rows:
+    elif status == "complete" and not rows:
         status = "no_reviews"
-    elif source_exhausted:
-        status = "source_exhausted"
     return rows, {
         "country": country.upper(),
         "language": language,
@@ -275,11 +244,9 @@ def collect_locale(package_id, country, language, cutoff, progress_callback=None
         "status": status,
         "error": error,
         "cutoff": cutoff.isoformat(),
-        "audit_as_of": audit_as_of.isoformat(),
         "oldest_review_seen": oldest_seen.isoformat() if oldest_seen else "",
         "newest_review_seen": newest_seen.isoformat() if newest_seen else "",
         "older_boundary_reviews": older_boundary_count,
-        "future_boundary_reviews": future_boundary_count,
     }
 
 # Lightweight, explainable keyword categories. Not an AI classifier.
@@ -315,22 +282,8 @@ def classify_review(row):
 def build_analysis(df):
     start = time.perf_counter()
     if df.empty:
-        summary = {
-            "total": 0, "average_rating": None, "one_two": 0,
-            "negative_pct": 0.0, "positive_pct": 0.0, "neutral_pct": 0.0,
-            "responded": 0, "unanswered": 0, "response_pct": 0.0,
-            "unanswered_pct": 0.0, "responded_pct": 0.0,
-            "star_counts": {str(star): 0 for star in range(1, 6)},
-        }
-        result = {
-            "summary": summary,
-            "markets": pd.DataFrame(columns=["country", "language", "reviews", "average_rating", "developer_replies", "reply_coverage_pct"]),
-            "languages": pd.DataFrame(columns=["language", "reviews", "average_rating", "developer_replies", "source_markets", "reply_coverage_pct"]),
-            "ratings": pd.DataFrame(columns=["rating", "reviews", "share_pct"]),
-            "sentiments": pd.DataFrame(columns=["sentiment", "reviews"]),
-            "themes": pd.DataFrame(columns=["theme", "reviews"]),
-            "classified": pd.DataFrame(columns=list(df.columns) + ["sentiment", "themes"]),
-        }
+        result = {"summary": {}, "markets": pd.DataFrame(), "languages": pd.DataFrame(),
+                  "ratings": pd.DataFrame(), "sentiments": pd.DataFrame(), "themes": pd.DataFrame()}
         return result, time.perf_counter() - start
     work = df.copy()
     classified = work.apply(classify_review, axis=1)
@@ -507,7 +460,7 @@ def generate_pdf(meta, analysis, locale_results):
     total = int(summary.get("total", 0))
     avg = f"{summary['average_rating']:.2f}/5" if summary.get("average_rating") is not None else "N/A"
     period_start = meta["cutoff"].strftime("%d %B %Y")
-    period_end = meta.get("audit_as_of", meta["generated"]).strftime("%d %B %Y")
+    period_end = meta["generated"].strftime("%d %B %Y")
     story = [Spacer(1, 50*mm)]
     app_label = safe_text(meta.get("application_name")) or safe_text(meta.get("package_id"))
     story.append(Paragraph(app_label.upper().replace("&", "&amp;"), styles["BFTitle"]))
@@ -663,46 +616,27 @@ def generate_pdf(meta, analysis, locale_results):
         f"and {summary.get('unanswered',0):,} without one. The absence of a public reply in this dataset does not establish that the customer received no support through other channels; a reply also does not establish that the reported issue was resolved.", styles["BFBody"]))
 
     story.append(Paragraph("8. Collection coverage and methodology", styles["BFSection"]))
-    client_coverage_labels = {
-        "complete": "Collection completed",
-        "source_exhausted": "Available source reviews collected",
-        "cutoff_reached": "60-day audit boundary reached",
-        "page_limit_reached": "Configured sample allowance used; additional reviews may exist",
-        "no_reviews": "No eligible reviews returned",
-        "partial": "Coverage is partial; see review count",
-        "failed": "Source data could not be retrieved",
-    }
-    status_rows = [["Source market", "Language", "Pages", "Reviews", "Coverage"]]
+    status_rows = [["Source market", "Language", "Reviews in audit window"]]
     for item in locale_results:
-        raw_status = str(item.get("status", "unknown"))
         status_rows.append([str(item.get("country", "")), str(item.get("language", "")),
-                            str(item.get("pages", 0)), str(item.get("reviews", 0)),
-                            client_coverage_labels.get(raw_status, "Coverage recorded")])
+                            f"{int(item.get('reviews', 0)):,}"])
     if len(status_rows) == 1:
-        status_rows.append(["—", "—", "0", "0", "No collection results"])
-    stt = Table(status_rows, colWidths=[27*mm, 24*mm, 18*mm, 23*mm, 53*mm], repeatRows=1)
+        status_rows.append(["—", "—", "0"])
+    stt = Table(status_rows, colWidths=[48*mm, 42*mm, 55*mm], repeatRows=1)
     stt.setStyle(TableStyle([("BACKGROUND", (0,0), (-1,0), colors.HexColor(NAVY)),
         ("TEXTCOLOR", (0,0), (-1,0), colors.white), ("FONTNAME", (0,0), (-1,-1), font_name),
         ("FONTSIZE", (0,0), (-1,-1), 7), ("GRID", (0,0), (-1,-1), .35, colors.HexColor("#d5dbe5")),
         ("VALIGN", (0,0), (-1,-1), "MIDDLE"), ("TOPPADDING", (0,0), (-1,-1), 5),
         ("BOTTOMPADDING", (0,0), (-1,-1), 5)]))
     story.append(stt)
-    cap_count = sum(1 for x in locale_results if x.get("status") == "page_limit_reached")
-    incomplete_count = sum(1 for x in locale_results if x.get("status") in ("failed", "partial"))
-    no_review_count = sum(1 for x in locale_results if x.get("status") == "no_reviews")
     story.append(Spacer(1, 3*mm))
-    coverage_note = (
-        f"Coverage note: {len(locale_results)} source streams were assessed. "
-        f"{cap_count} stream(s) reached the configured sampling allowance; "
-        f"{incomplete_count} stream(s) have incomplete retrieval; "
-        f"{no_review_count} stream(s) returned no eligible reviews. "
-        "The review counts and page totals above define the observed sample."
-    )
-    story.append(Paragraph(coverage_note, styles["BFSmall"]))
+    total_window_reviews = sum(int(x.get("reviews", 0) or 0) for x in locale_results)
+    story.append(Paragraph(
+        f"The audit processed {len(locale_results)} selected language/source-market streams and identified {total_window_reviews:,} unique in-window review records before cross-market deduplication. Counts below represent the reviews retained for analysis in each selected stream.", styles["BFSmall"]))
     market_names = {"en": "English=US", "es": "Spanish=Spain", "de": "German=Germany", "ar": "Arabic=Egypt", "pt": "Portuguese=Portugal", "fr": "French=France"}
     selected_market_text = ", ".join(market_names.get(code, code.upper()) for code in meta.get("languages", []))
     story.append(Paragraph(
-        "Methodology: newest-first Google Play review retrieval within a fixed UTC interval, up to 50 pages per language stream, and global deduplication by review ID. "
+        "Methodology: newest-first Google Play review retrieval, rolling 60-day cutoff, up to 50 pages per language stream, and global deduplication by review ID. "
         f"Selected designated source markets: {selected_market_text}. "
         "Results represent the selected source-market samples and are not worldwide language totals. Google Play availability, pagination, throttling and locale behavior may affect completeness. Sentiment and theme labels are analytical indicators and should be validated against the underlying review text.", styles["BFSmall"]))
 
@@ -753,7 +687,7 @@ def normalise_locale_results(results):
     Prefer real collection evidence (pages/reviews) over empty placeholder
     records, then prefer the more informative terminal status.
     """
-    rank = {"failed": 0, "partial": 1, "no_reviews": 2, "complete": 3, "source_exhausted": 4, "cutoff_reached": 5, "page_limit_reached": 6}
+    rank = {"failed": 0, "partial": 1, "no_reviews": 2, "complete": 3, "cutoff_reached": 4, "page_limit_reached": 5}
     unique = {}
     for item in results:
         country = str(item.get("country", "")).strip().upper()
@@ -784,8 +718,7 @@ def normalise_locale_results(results):
 with st.sidebar:
     st.header("New audit")
     with st.form("audit_setup", clear_on_submit=False):
-        application_name = st.text_input("Application name", placeholder="e.g. Snapchat")
-        package_id = st.text_input("Google Play package ID", placeholder="com.example.app")
+        package_id = st.text_input("Google Play App ID (package ID)", placeholder="com.example.app")
         selected_language_names = st.multiselect(
             "Languages to audit",
             options=list(LANGUAGES.keys()),
@@ -812,9 +745,8 @@ if submitted:
                     "excel_bytes", "csv_bytes", "audit_id", "last_error"]:
             st.session_state[key] = None if key in ["audit_df", "audit_meta", "analysis", "audit_id", "last_error"] else []
         st.session_state.audit_running = True
-        collection_started = utc_now()
-        audit_as_of = collection_started
-        cutoff = audit_as_of - timedelta(days=AUDIT_DAYS)
+        generated = utc_now()
+        cutoff = generated - timedelta(days=AUDIT_DAYS)
         locale_plan = [(LANGUAGE_SOURCE_MARKETS[language], language) for language in languages]
         total_locales = len(locale_plan)
         collected = []
@@ -833,9 +765,15 @@ if submitted:
                     text=f"{country.upper()} / {language}: fetched page {pages} · {count} in-window reviews"
                 )
             try:
-                rows, result = collect_locale(clean_package, country, language, cutoff, update_locale, audit_as_of)
+                rows, result = collect_locale(clean_package, country, language, cutoff, update_locale)
                 collected.extend(rows)
                 locale_results.append(result)
+                # Replace the interim page counter with a definitive, client-safe
+                # completion message once the 60-day boundary has been evaluated.
+                current_progress.progress(
+                    1.0,
+                    text=f"{country.upper()} / {language}: 60-day collection complete · {result['reviews']:,} reviews"
+                )
             except Exception as exc:
                 locale_results.append({
                     "country": country.upper(), "language": language, "pages": 0,
@@ -844,7 +782,6 @@ if submitted:
             completed += 1
             progress.progress(completed / total_locales, text=f"Completed {completed}/{total_locales} locales")
         collection_seconds = time.perf_counter() - started
-        collection_completed = utc_now()
         locale_results = normalise_locale_results(locale_results)
         # Render one consolidated status table only after all streams finish.
         # This avoids stale/duplicate placeholder messages from successive runs.
@@ -854,32 +791,23 @@ if submitted:
         )
         raw_locale_review_count = len(collected)
         df = pd.DataFrame(collected)
-        duplicate_review_ids = 0
-        out_of_window_reviews = 0
         if not df.empty:
-            duplicate_review_ids = int(df["review_id"].duplicated().sum())
             df = df.drop_duplicates(subset=["review_id"]).reset_index(drop=True)
-            before_window_filter = len(df)
             df = df[df["date_utc"].notna()].copy()
-            df = df[(df["date_utc"] >= cutoff) & (df["date_utc"] <= audit_as_of)].copy()
-            out_of_window_reviews = before_window_filter - len(df)
+            df = df[df["date_utc"] >= cutoff].copy()
         analysis, analysis_seconds = build_analysis(df)
         st.session_state.audit_df = df
         st.session_state.audit_meta = {
             "package_id": clean_package,
-            "application_name": application_name.strip() or clean_package,
+            "application_name": clean_package,
             "countries": sorted({LANGUAGE_SOURCE_MARKETS[language].upper() for language in languages}),
             "source_markets": {language: LANGUAGE_SOURCE_MARKETS[language] for language in languages},
             "languages": languages,
             "locale_combinations": len(locale_plan),
             "raw_locale_reviews": raw_locale_review_count,
-            "duplicate_overlap": duplicate_review_ids,
-            "out_of_window_reviews": out_of_window_reviews,
+            "duplicate_overlap": max(0, raw_locale_review_count - len(df)),
             "cutoff": cutoff,
-            "audit_as_of": audit_as_of,
-            "generated": collection_completed,
-            "collection_started": collection_started,
-            "collection_completed": collection_completed,
+            "generated": generated,
             "collection_seconds": collection_seconds,
         }
         st.session_state.locale_results = locale_results
@@ -965,7 +893,7 @@ if nav == "Executive overview":
     st.markdown("#### Audit coverage")
     st.dataframe(pd.DataFrame(locale_results), use_container_width=True, hide_index=True)
     if meta.get("duplicate_overlap", 0):
-        st.info(f"The selected language streams returned {meta['raw_locale_reviews']:,} rows; {meta['duplicate_overlap']:,} repeated review IDs were removed and {meta.get('out_of_window_reviews', 0):,} out-of-window records were excluded, leaving {summary['total']:,} unique in-window reviews. Each stream uses one disclosed source market; results are not worldwide language totals.")
+        st.info(f"The six language streams returned {meta['raw_locale_reviews']:,} rows; {meta['duplicate_overlap']:,} repeated review IDs were removed, leaving {summary['total']:,} unique reviews. Each stream uses one disclosed source market; results are not worldwide language totals.")
     st.caption(f"Collection: {st.session_state.timings.get('collection_seconds', 0):.1f}s · Analysis: {st.session_state.timings.get('analysis_seconds', 0):.2f}s")
     if st.session_state.last_error:
         st.error(st.session_state.last_error)
@@ -1033,8 +961,7 @@ elif nav == "Developer responses":
                  use_container_width=True, hide_index=True)
 
 elif nav == "Collection status":
-    st.subheader("Internal collection diagnostics")
-    st.caption("Technical source details are retained here for audit verification; the client PDF uses plain-language coverage descriptions.")
+    st.subheader("Collection status")
     st.dataframe(pd.DataFrame(locale_results), use_container_width=True, hide_index=True)
     cutoff_reached = [x for x in locale_results if x["status"] == "cutoff_reached"]
     limited = [x for x in locale_results if x["status"] == "page_limit_reached"]
