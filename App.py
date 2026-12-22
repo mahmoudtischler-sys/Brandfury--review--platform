@@ -23,6 +23,12 @@ from reportlab.pdfbase import pdfmetrics
 from reportlab.pdfbase.ttfonts import TTFont
 from reportlab.lib.utils import ImageReader
 from reportlab.pdfgen import canvas
+from docx import Document
+from docx.shared import Inches, Pt, RGBColor
+from docx.enum.text import WD_ALIGN_PARAGRAPH
+from docx.enum.table import WD_TABLE_ALIGNMENT, WD_CELL_VERTICAL_ALIGNMENT
+from docx.oxml import OxmlElement
+from docx.oxml.ns import qn
 
 try:
     import arabic_reshaper
@@ -96,6 +102,7 @@ DEFAULTS = {
     "locale_results": [],
     "analysis": None,
     "pdf_bytes": None,
+    "docx_bytes": None,
     "excel_bytes": None,
     "csv_bytes": None,
     "audit_id": None,
@@ -681,6 +688,194 @@ def make_excel(df, locale_results, analysis):
     return out.getvalue()
 
 
+
+def make_word_report(meta, df, locale_results, analysis):
+    """Build a fully editable Word client report using native text and tables."""
+    doc = Document()
+    section = doc.sections[0]
+    section.top_margin = Inches(0.65)
+    section.bottom_margin = Inches(0.65)
+    section.left_margin = Inches(0.75)
+    section.right_margin = Inches(0.75)
+
+    navy = "111827"
+    orange = "FF5A00"
+    grey = "64748B"
+
+    styles = doc.styles
+    styles['Normal'].font.name = 'Arial'
+    styles['Normal'].font.size = Pt(9)
+    styles['Normal'].font.color.rgb = RGBColor(38, 50, 68)
+    styles['Normal'].paragraph_format.space_after = Pt(5)
+    for style_name, size, color in [('Title', 26, navy), ('Heading 1', 16, navy), ('Heading 2', 12, orange)]:
+        stl = styles[style_name]
+        stl.font.name = 'Arial'
+        stl.font.size = Pt(size)
+        stl.font.bold = True
+        stl.font.color.rgb = RGBColor.from_string(color)
+
+    def shade(cell, fill):
+        tc_pr = cell._tc.get_or_add_tcPr()
+        shd = OxmlElement('w:shd')
+        shd.set(qn('w:fill'), fill)
+        tc_pr.append(shd)
+
+    def set_cell_text(cell, value, bold=False, color=None, size=8):
+        cell.text = ''
+        para = cell.paragraphs[0]
+        para.paragraph_format.space_after = Pt(2)
+        run = para.add_run('' if value is None else str(value))
+        run.bold = bold
+        run.font.name = 'Arial'
+        run.font.size = Pt(size)
+        if color:
+            run.font.color.rgb = RGBColor.from_string(color)
+        cell.vertical_alignment = WD_CELL_VERTICAL_ALIGNMENT.CENTER
+
+    def add_table(headers, rows):
+        table = doc.add_table(rows=1, cols=len(headers))
+        table.alignment = WD_TABLE_ALIGNMENT.CENTER
+        table.style = 'Table Grid'
+        for i, header in enumerate(headers):
+            set_cell_text(table.rows[0].cells[i], header, True, 'FFFFFF', 8)
+            shade(table.rows[0].cells[i], navy)
+        for row in rows:
+            cells = table.add_row().cells
+            for i, value in enumerate(row):
+                set_cell_text(cells[i], value, size=8)
+        doc.add_paragraph().paragraph_format.space_after = Pt(1)
+        return table
+
+    # Header and footer
+    header = section.header.paragraphs[0]
+    header.alignment = WD_ALIGN_PARAGRAPH.RIGHT
+    run = header.add_run('BRANDFURY  |  REVIEW INTELLIGENCE')
+    run.bold = True
+    run.font.name = 'Arial'
+    run.font.size = Pt(8)
+    run.font.color.rgb = RGBColor.from_string(orange)
+    footer = section.footer.paragraphs[0]
+    footer.alignment = WD_ALIGN_PARAGRAPH.CENTER
+    fr = footer.add_run('BRANDFURY  ·  BEYOND REVIEWS. BEYOND REPLIES. BETTER CUSTOMER EXPERIENCES.')
+    fr.font.name = 'Arial'; fr.font.size = Pt(7); fr.font.color.rgb = RGBColor.from_string(grey)
+
+    if Path(BRAND_LOGO_PATH).exists():
+        try:
+            para = doc.add_paragraph()
+            para.alignment = WD_ALIGN_PARAGRAPH.LEFT
+            para.add_run().add_picture(BRAND_LOGO_PATH, width=Inches(1.65))
+        except Exception:
+            pass
+
+    app_label = safe_text(meta.get('application_name')) or safe_text(meta.get('package_id')) or 'Google Play application'
+    title = doc.add_paragraph(style='Title')
+    title.add_run(app_label.upper())
+    sub = doc.add_paragraph()
+    r = sub.add_run('APP REVIEWS & CUSTOMER EXPERIENCE AUDIT')
+    r.bold = True; r.font.size = Pt(13); r.font.color.rgb = RGBColor.from_string(orange)
+    doc.add_paragraph('Prepared by Brandfury')
+    doc.add_paragraph(f"Google Play package ID: {safe_text(meta.get('package_id'))}")
+    cutoff = meta.get('cutoff')
+    generated = meta.get('generated')
+    if cutoff and generated:
+        doc.add_paragraph(f"Audit period: {cutoff.strftime('%d %B %Y')} – {generated.strftime('%d %B %Y')} (rolling 60 days)")
+    doc.add_page_break()
+
+    summary = analysis.get('summary', {})
+    doc.add_heading('1. Executive overview', level=1)
+    total = int(summary.get('total', len(df)))
+    avg = summary.get('average_rating')
+    avg_text = f'{avg:.2f}/5' if avg is not None else 'N/A'
+    metrics = [
+        ('Unique reviews', f'{total:,}'),
+        ('Average rating', avg_text),
+        ('Developer replies', f"{int(summary.get('responded', 0)):,} ({summary.get('responded_pct', 0):.1f}%)"),
+        ('No recorded reply', f"{int(summary.get('unanswered', 0)):,} ({summary.get('unanswered_pct', 0):.1f}%)"),
+        ('1–2 star reviews', f"{int(summary.get('one_two', 0)):,}"),
+    ]
+    add_table(['Metric', 'Result'], metrics)
+    doc.add_paragraph('This report summarises the reviews collected from the selected Google Play source markets during the defined audit period. Review text and tables in this document are editable.')
+
+    doc.add_heading('2. Market and language performance', level=1)
+    market_df = analysis.get('markets', pd.DataFrame())
+    if not market_df.empty:
+        rows = []
+        for _, row in market_df.iterrows():
+            rows.append([row.get('country', ''), row.get('language', ''), int(row.get('reviews', 0)),
+                         f"{float(row.get('average_rating', 0)):.2f}" if pd.notna(row.get('average_rating')) else 'N/A',
+                         int(row.get('developer_replies', 0)), f"{float(row.get('reply_coverage_pct', 0)):.1f}%"])
+        add_table(['Market', 'Language', 'Reviews', 'Avg. rating', 'Replies', 'Reply coverage'], rows)
+    else:
+        doc.add_paragraph('No market-level data available.')
+
+    doc.add_heading('3. Rating distribution', level=1)
+    ratings = analysis.get('ratings', pd.DataFrame())
+    if not ratings.empty:
+        add_table(['Rating', 'Reviews', 'Share'], [[f"{int(r.rating)} stars", int(r.reviews), f"{float(r.share_pct):.1f}%"] for r in ratings.itertuples()])
+
+    doc.add_heading('4. Sentiment overview', level=1)
+    sentiments = analysis.get('sentiments', pd.DataFrame())
+    if not sentiments.empty:
+        add_table(['Sentiment', 'Reviews'], [[str(r.sentiment), int(r.reviews)] for r in sentiments.itertuples()])
+
+    doc.add_heading('5. Recurring themes', level=1)
+    themes = analysis.get('themes', pd.DataFrame())
+    if not themes.empty:
+        add_table(['Theme', 'Review mentions'], [[str(r.theme), int(r.reviews)] for r in themes.itertuples()])
+    else:
+        doc.add_paragraph('No recurring themes were identified by the current keyword-based classification.')
+
+    doc.add_heading('6. Review examples', level=1)
+    doc.add_paragraph('The examples below retain the full review text and are editable. Reviewer display names are omitted from this client report.')
+    examples = df.copy()
+    if not examples.empty:
+        examples['rating_num'] = pd.to_numeric(examples.get('rating'), errors='coerce')
+        examples = examples[examples['rating_num'] <= 2].sort_values(['rating_num', 'date_utc'], ascending=[True, False]).head(30)
+    if examples.empty:
+        doc.add_paragraph('No 1–2 star review examples were available in the collected dataset.')
+    else:
+        for idx, row in enumerate(examples.itertuples(index=False), 1):
+            date_value = getattr(row, 'date_utc', None)
+            date_text = date_value.strftime('%d %b %Y') if hasattr(date_value, 'strftime') else safe_text(date_value)
+            rating_value = safe_text(getattr(row, 'rating', ''))
+            country = safe_text(getattr(row, 'country', ''))
+            language = safe_text(getattr(row, 'language', ''))
+            doc.add_heading(f"Example {idx} · {rating_value} stars · {country} / {language} · {date_text}", level=2)
+            review_text = safe_text(getattr(row, 'review_text', '')) or '[No written review text]'
+            doc.add_paragraph(review_text)
+            reply_text = safe_text(getattr(row, 'developer_reply', ''))
+            if reply_text:
+                p = doc.add_paragraph()
+                label = p.add_run('Developer reply: '); label.bold = True; label.font.color.rgb = RGBColor.from_string(orange)
+                p.add_run(reply_text)
+            else:
+                p = doc.add_paragraph()
+                label = p.add_run('Developer reply: '); label.bold = True
+                p.add_run('No recorded reply')
+
+    doc.add_heading('7. Developer response analysis', level=1)
+    doc.add_paragraph(f"{int(summary.get('responded', 0)):,} of {total:,} collected reviews have a recorded developer reply ({summary.get('responded_pct', 0):.1f}%). {int(summary.get('unanswered', 0)):,} have no recorded reply in the collected data.")
+
+    doc.add_heading('8. Collection methodology and coverage', level=1)
+    locale_rows = []
+    for item in locale_results:
+        locale_rows.append([str(item.get('country', '')).upper(), str(item.get('language', '')).lower(),
+                            int(item.get('reviews', 0) or 0), int(item.get('pages', 0) or 0)])
+    if locale_rows:
+        add_table(['Source market', 'Language', 'Reviews', 'Pages requested'], locale_rows)
+    doc.add_paragraph('Methodology: newest-first Google Play review retrieval, rolling 60-day cutoff, up to 50 pages per language stream, and deduplication by review ID. Results represent selected source-market samples and are not worldwide language totals. Google Play availability, pagination, throttling and locale behavior may affect completeness. Sentiment and theme labels are analytical indicators and should be validated against the underlying review text.')
+
+    doc.add_heading('9. Contact Brandfury', level=1)
+    doc.add_paragraph(f'Email: {BRAND_EMAIL}')
+    doc.add_paragraph('WhatsApp: +351 928 305 852')
+    doc.add_paragraph('Website: brandfurysolutions.blogspot.com')
+    doc.add_paragraph('BRANDFURY · BEYOND REVIEWS. BEYOND REPLIES. BETTER CUSTOMER EXPERIENCES.')
+
+    output = io.BytesIO()
+    doc.save(output)
+    output.seek(0)
+    return output.getvalue()
+
 def normalise_locale_results(results):
     """Return exactly one useful status record per country/language stream.
 
@@ -741,7 +936,7 @@ if submitted:
         st.error("Select at least one language.")
     else:
         # A new audit deliberately replaces the previous in-memory audit.
-        for key in ["audit_df", "audit_meta", "locale_results", "analysis", "pdf_bytes",
+        for key in ["audit_df", "audit_meta", "locale_results", "analysis", "pdf_bytes", "docx_bytes",
                     "excel_bytes", "csv_bytes", "audit_id", "last_error"]:
             st.session_state[key] = None if key in ["audit_df", "audit_meta", "analysis", "audit_id", "last_error"] else []
         st.session_state.audit_running = True
@@ -1035,6 +1230,25 @@ elif nav == "Export centre":
                     mime="text/csv",
                     key="download_csv",
                 )
+        st.divider()
+        st.markdown("**Editable Word report**")
+        st.caption("A fully editable .docx report with selectable review text, editable tables and Brandfury styling.")
+        if st.button("Prepare Word report", key="prepare_word"):
+            try:
+                with st.spinner("Preparing editable Word report…"):
+                    st.session_state.docx_bytes = make_word_report(meta, df, locale_results, analysis)
+                st.success("Editable Word report prepared.")
+            except Exception as exc:
+                st.session_state.docx_bytes = None
+                st.error(f"Word export failed: {type(exc).__name__}: {exc}")
+        if st.session_state.docx_bytes:
+            st.download_button(
+                "Download editable Word report",
+                data=st.session_state.docx_bytes,
+                file_name=f"brandfury_audit_{st.session_state.audit_id}.docx",
+                mime="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                key="download_word",
+            )
 
 st.divider()
 st.caption("Brandfury Review Intelligence · Temporary in-session audit · No permanent review database")
