@@ -405,6 +405,7 @@ def save_collection_run(data):
         conn.close()
 
 
+@st.cache_data(ttl=120, max_entries=64, show_spinner=False)
 def load_coverage(app_id, days):
     conn = get_db()
     df = pd.read_sql_query("""
@@ -573,6 +574,7 @@ def collect_reviews(app_id, app_name, country, language, days, max_pages):
 # LOAD FILTERED REVIEWS
 # =========================================================
 
+@st.cache_data(ttl=120, max_entries=64, show_spinner=False)
 def load_data(app_id, days, country, languages, stars, reply_status):
     conn = get_db()
     cutoff = (
@@ -643,6 +645,7 @@ def load_data(app_id, days, country, languages, stars, reply_status):
 # Respects date, country and language filters only.
 # =========================================================
 
+@st.cache_data(ttl=120, max_entries=64, show_spinner=False)
 def load_audit_data(app_id, days, country, languages):
     conn = get_db()
 
@@ -822,6 +825,7 @@ def classify_review(text):
     return matched
 
 
+@st.cache_data(ttl=300, max_entries=16, show_spinner=False)
 def build_problem_data(df):
     if df.empty:
         return pd.DataFrame()
@@ -1731,6 +1735,8 @@ if st.sidebar.button("Collect Reviews", use_container_width=True):
                 f"Page limit: {page_limited} | Errors: {errors} | "
                 f"Locales checked: {len(results)}"
             )
+            # Newly collected reviews must be visible immediately; clear cached reads.
+            st.cache_data.clear()
             st.rerun()
 
 # A database backup is an internal recovery file and contains original review
@@ -1770,517 +1776,521 @@ if st.session_state.get("brandfury_db_backup"):
 
 # =========================================================
 # LAZY-LOADED DASHBOARD SECTIONS
-# Only the selected section runs its queries and calculations.
+# Keep the original tab interface, but execute only the selected tab.
+# Requires Streamlit 1.47+ for tab selection events and the .open property.
 # =========================================================
 
 st.title("Review Intelligence")
 st.caption(f"{app_name} | {app_id}")
 
-section_names = [
-    "Overview",
-    "Problem Intelligence",
-    "Coverage & Accuracy",
-    "Review Records",
-    "AI Audit Export"
-]
-active_section = st.radio(
-    "Dashboard section",
-    section_names,
-    horizontal=True,
-    key="active_dashboard_section"
+dashboard_tabs = st.tabs(
+    [
+        "Overview",
+        "Problem Intelligence",
+        "Coverage & Accuracy",
+        "Review Records",
+        "AI Audit Export"
+    ],
+    on_change="rerun",
+    key="brandfury_dashboard_tabs"
 )
 
-if active_section == "Overview":
-    audit_df = load_audit_data(app_id, days, country, languages)
-    # Audit KPIs and charts always use the complete date/country/language scope.
-    # Star and reply filters are reserved for Review Records exploration.
-    if audit_df.empty:
-        st.info("No reviews in the selected audit scope. Use Collect Reviews.")
-    else:
-        total = len(audit_df)
-        star_counts = (
-            audit_df["score"].value_counts()
-            .reindex([1, 2, 3, 4, 5], fill_value=0)
-            .astype(int)
+if dashboard_tabs[0].open:
+    with dashboard_tabs[0]:
+        audit_df = load_audit_data(app_id, days, country, languages)
+        # Audit KPIs and charts always use the complete date/country/language scope.
+        # Star and reply filters are reserved for Review Records exploration.
+        if audit_df.empty:
+            st.info("No reviews in the selected audit scope. Use Collect Reviews.")
+        else:
+            total = len(audit_df)
+            star_counts = (
+                audit_df["score"].value_counts()
+                .reindex([1, 2, 3, 4, 5], fill_value=0)
+                .astype(int)
+            )
+            average = audit_df["score"].mean()
+            has_reply = (
+                audit_df["reply_content"].fillna("").str.strip() != ""
+            )
+            with_reply = int(has_reply.sum())
+            without_reply = total - with_reply
+            low_ratings = int(audit_df["score"].isin([1, 2]).sum())
+
+            st.subheader(f"Audit Overview — Last {days} Days")
+            st.caption("Complete selected audit scope: all 1–5 star reviews, with and without developer replies.")
+            c1, c2, c3, c4 = st.columns(4)
+            c1.metric("Total Reviews", f"{total:,}")
+            c2.metric("1–2 Star Reviews", f"{low_ratings:,}")
+            c3.metric("With Reply", f"{with_reply:,}")
+            c4.metric("Average Rating", f"{average:.2f} / 5")
+
+            st.subheader("Star Rating Distribution")
+            star_table = pd.DataFrame({
+                "Star Rating": [
+                    "1 Star", "2 Stars", "3 Stars", "4 Stars", "5 Stars"
+                ],
+                "Reviews": [int(star_counts[i]) for i in [1, 2, 3, 4, 5]]
+            })
+            star_table["Percentage"] = (
+                star_table["Reviews"] / total * 100
+            ).round(2)
+
+            st.dataframe(star_table, use_container_width=True, hide_index=True)
+            st.bar_chart(star_table.set_index("Star Rating")["Reviews"])
+
+            st.subheader("Developer Reply Analysis")
+            reply_table = pd.DataFrame({
+                "Reply Status": ["With Reply", "Without Reply"],
+                "Reviews": [with_reply, without_reply]
+            })
+            st.dataframe(reply_table, use_container_width=True, hide_index=True)
+
+            st.subheader("Data Validation")
+            if int(star_counts.sum()) == total:
+                st.success(
+                    f"Star distribution verified: {int(star_counts.sum()):,} = {total:,}"
+                )
+            else:
+                st.error("Star distribution mismatch.")
+
+            if with_reply + without_reply == total:
+                st.success("Reply status totals verified.")
+            else:
+                st.error("Reply status totals do not match total reviews.")
+
+
+        # =========================================================
+
+elif dashboard_tabs[1].open:
+    with dashboard_tabs[1]:
+        audit_df = load_audit_data(app_id, days, country, languages)
+        problem_df = pd.DataFrame()
+        st.header("User Problem Intelligence")
+        st.caption(
+            "Problem Intelligence uses the complete selected audit scope, regardless of Review Records filters. "
+            "Problem categories and chart labels are displayed in English; original review text remains unchanged."
         )
-        average = audit_df["score"].mean()
-        has_reply = (
-            audit_df["reply_content"].fillna("").str.strip() != ""
-        )
-        with_reply = int(has_reply.sum())
-        without_reply = total - with_reply
-        low_ratings = int(audit_df["score"].isin([1, 2]).sum())
 
-        st.subheader(f"Audit Overview — Last {days} Days")
-        st.caption("Complete selected audit scope: all 1–5 star reviews, with and without developer replies.")
-        c1, c2, c3, c4 = st.columns(4)
-        c1.metric("Total Reviews", f"{total:,}")
-        c2.metric("1–2 Star Reviews", f"{low_ratings:,}")
-        c3.metric("With Reply", f"{with_reply:,}")
-        c4.metric("Average Rating", f"{average:.2f} / 5")
+        if audit_df.empty:
+            st.info("Collect reviews first to generate problem analysis.")
+        else:
+            problem_df = build_problem_data(audit_df)
 
-        st.subheader("Star Rating Distribution")
-        star_table = pd.DataFrame({
-            "Star Rating": [
-                "1 Star", "2 Stars", "3 Stars", "4 Stars", "5 Stars"
-            ],
-            "Reviews": [int(star_counts[i]) for i in [1, 2, 3, 4, 5]]
-        })
-        star_table["Percentage"] = (
-            star_table["Reviews"] / total * 100
-        ).round(2)
+            analyzed_reviews = audit_df[
+                audit_df["content"].fillna("").str.strip() != ""
+            ].copy()
+            analyzed_reviews["problem_categories"] = analyzed_reviews[
+                "content"
+            ].apply(classify_review)
 
-        st.dataframe(star_table, use_container_width=True, hide_index=True)
-        st.bar_chart(star_table.set_index("Star Rating")["Reviews"])
+            matched_review_ids = set(
+                analyzed_reviews[
+                    analyzed_reviews["problem_categories"].apply(len) > 0
+                ]["review_id"]
+            )
 
-        st.subheader("Developer Reply Analysis")
-        reply_table = pd.DataFrame({
-            "Reply Status": ["With Reply", "Without Reply"],
-            "Reviews": [with_reply, without_reply]
-        })
-        st.dataframe(reply_table, use_container_width=True, hide_index=True)
+            unmatched_count = len(analyzed_reviews) - len(matched_review_ids)
+            matched_count = len(matched_review_ids)
+            total_text_reviews = len(analyzed_reviews)
 
-        st.subheader("Data Validation")
-        if int(star_counts.sum()) == total:
-            st.success(
-                f"Star distribution verified: {int(star_counts.sum()):,} = {total:,}"
+            p1, p2, p3 = st.columns(3)
+            p1.metric("Reviews Containing Identified Problems", f"{matched_count:,}")
+            p2.metric("Reviews Without Matched Problem", f"{unmatched_count:,}")
+            p3.metric(
+                "Problem Identification Rate",
+                f"{(matched_count / total_text_reviews * 100) if total_text_reviews else 0:.1f}%"
+            )
+
+            st.info(
+                "Classification is keyword-based and multilingual. "
+                "A review may match more than one category. Unmatched reviews "
+                "are not automatically assumed to be positive."
+            )
+
+            if problem_df.empty:
+                st.warning(
+                    "No reviews matched the current problem keyword dictionary. "
+                    "This does not mean the app has no user problems."
+                )
+            else:
+                summary_rows = []
+
+                for category, group in problem_df.groupby("problem_categories"):
+                    summary_rows.append({
+                        "Problem Category": category,
+                        "Review Count": int(group["review_id"].nunique()),
+                        "Estimated Unique Reviewers": estimated_unique_users(
+                            group["reviewer"]
+                        ),
+                        "Share of Problem-Matched Reviews (%)": round(
+                            group["review_id"].nunique()
+                            / max(matched_count, 1) * 100, 2
+                        ),
+                        "1–2 Star Reviews": int(
+                            group[group["score"].isin([1, 2])]["review_id"].nunique()
+                        ),
+                        "Without Developer Reply": int(
+                            group[
+                                group["reply_content"].fillna("").str.strip() == ""
+                            ]["review_id"].nunique()
+                        )
+                    })
+
+                problem_summary = pd.DataFrame(summary_rows)
+                problem_summary = problem_summary.sort_values(
+                    "Review Count", ascending=False
+                )
+
+                st.subheader("Problem Distribution")
+                st.bar_chart(
+                    problem_summary.set_index("Problem Category")["Review Count"]
+                )
+
+                st.subheader("Problem Counts & User Estimates")
+                st.dataframe(
+                    problem_summary,
+                    use_container_width=True,
+                    hide_index=True
+                )
+
+                st.caption(
+                    "Estimated Unique Reviewers uses distinct reviewer display names. "
+                    "Dashboard-only estimate based on display names; it is not exported and is not a verified count of unique Google accounts."
+                )
+
+                st.subheader("Problem Trends")
+                trend_df = problem_df.copy()
+                trend_df["Review Date"] = pd.to_datetime(
+                    trend_df["review_date"], utc=True, errors="coerce"
+                ).dt.strftime("%Y-%m-%d")
+
+                trend_table = (
+                    trend_df.groupby(
+                        ["Review Date", "problem_categories"]
+                    )["review_id"]
+                    .nunique()
+                    .reset_index(name="Review Count")
+                    .rename(columns={
+                        "problem_categories": "Problem Category"
+                    })
+                )
+
+                trend_pivot = trend_table.pivot(
+                    index="Review Date",
+                    columns="Problem Category",
+                    values="Review Count"
+                ).fillna(0)
+
+                if not trend_pivot.empty:
+                    st.line_chart(trend_pivot)
+
+                st.subheader("Problem Severity by Star Rating")
+                severity = (
+                    problem_df.groupby(
+                        ["problem_categories", "score"]
+                    )["review_id"]
+                    .nunique()
+                    .reset_index(name="Reviews")
+                    .rename(columns={
+                        "problem_categories": "Problem Category",
+                        "score": "Star Rating"
+                    })
+                )
+                st.dataframe(
+                    severity,
+                    use_container_width=True,
+                    hide_index=True
+                )
+
+                st.subheader("Unanswered Problem Reviews")
+                unanswered = problem_df[
+                    problem_df["reply_content"].fillna("").str.strip() == ""
+                ].copy()
+
+                unanswered_summary = (
+                    unanswered.groupby("problem_categories")["review_id"]
+                    .nunique()
+                    .sort_values(ascending=False)
+                    .reset_index()
+                    .rename(columns={
+                        "problem_categories": "Problem Category",
+                        "review_id": "Unanswered Reviews"
+                    })
+                )
+                st.dataframe(
+                    unanswered_summary,
+                    use_container_width=True,
+                    hide_index=True
+                )
+
+                st.subheader("Customer Voice — Original Review Examples")
+                selected_problem = st.selectbox(
+                    "Select Problem Category",
+                    problem_summary["Problem Category"].tolist()
+                )
+
+                examples = problem_df[
+                    problem_df["problem_categories"] == selected_problem
+                ].sort_values("review_date", ascending=False).head(10)
+
+                for _, row in examples.iterrows():
+                    with st.container(border=True):
+                        st.write(
+                            f"**{int(row['score'])} Stars** | "
+                            f"{row['reviewer'] or 'Unknown reviewer'}"
+                        )
+                        st.write(row["content"])
+                        st.caption(
+                            f"Review date: {row['review_date']} | "
+                            f"Developer reply: "
+                            f"{'Yes' if str(row['reply_content'] or '').strip() else 'No'}"
+                        )
+
+
+
+
+        # =========================================================
+
+elif dashboard_tabs[2].open:
+    with dashboard_tabs[2]:
+        st.header("Coverage & Accuracy Check")
+        coverage = load_coverage(app_id, days)
+        # Coverage must describe the same selected audit scope as the review data.
+        if not coverage.empty:
+            if country != "Global":
+                coverage = coverage[coverage["country"] == COUNTRIES[country]["code"]]
+            if languages:
+                coverage = coverage[coverage["language"].isin(languages)]
+
+        if coverage.empty:
+            st.info(
+                "No coverage history yet. Run Collect Reviews to record "
+                "country and language collection results."
             )
         else:
-            st.error("Star distribution mismatch.")
-
-        if with_reply + without_reply == total:
-            st.success("Reply status totals verified.")
-        else:
-            st.error("Reply status totals do not match total reviews.")
-
-
-    # =========================================================
-
-elif active_section == "Problem Intelligence":
-    audit_df = load_audit_data(app_id, days, country, languages)
-    problem_df = pd.DataFrame()
-    st.header("User Problem Intelligence")
-    st.caption(
-        "Problem Intelligence uses the complete selected audit scope, regardless of Review Records filters. "
-        "Problem categories and chart labels are displayed in English; original review text remains unchanged."
-    )
-
-    if audit_df.empty:
-        st.info("Collect reviews first to generate problem analysis.")
-    else:
-        problem_df = build_problem_data(audit_df)
-
-        analyzed_reviews = audit_df[
-            audit_df["content"].fillna("").str.strip() != ""
-        ].copy()
-        analyzed_reviews["problem_categories"] = analyzed_reviews[
-            "content"
-        ].apply(classify_review)
-
-        matched_review_ids = set(
-            analyzed_reviews[
-                analyzed_reviews["problem_categories"].apply(len) > 0
-            ]["review_id"]
-        )
-
-        unmatched_count = len(analyzed_reviews) - len(matched_review_ids)
-        matched_count = len(matched_review_ids)
-        total_text_reviews = len(analyzed_reviews)
-
-        p1, p2, p3 = st.columns(3)
-        p1.metric("Reviews Containing Identified Problems", f"{matched_count:,}")
-        p2.metric("Reviews Without Matched Problem", f"{unmatched_count:,}")
-        p3.metric(
-            "Problem Identification Rate",
-            f"{(matched_count / total_text_reviews * 100) if total_text_reviews else 0:.1f}%"
-        )
-
-        st.info(
-            "Classification is keyword-based and multilingual. "
-            "A review may match more than one category. Unmatched reviews "
-            "are not automatically assumed to be positive."
-        )
-
-        if problem_df.empty:
-            st.warning(
-                "No reviews matched the current problem keyword dictionary. "
-                "This does not mean the app has no user problems."
+            date_reached = int(
+                coverage["status"].isin([
+                    "date_boundary_reached", "incremental_update_complete"
+                ]).sum()
             )
-        else:
-            summary_rows = []
-
-            for category, group in problem_df.groupby("problem_categories"):
-                summary_rows.append({
-                    "Problem Category": category,
-                    "Review Count": int(group["review_id"].nunique()),
-                    "Estimated Unique Reviewers": estimated_unique_users(
-                        group["reviewer"]
-                    ),
-                    "Share of Problem-Matched Reviews (%)": round(
-                        group["review_id"].nunique()
-                        / max(matched_count, 1) * 100, 2
-                    ),
-                    "1–2 Star Reviews": int(
-                        group[group["score"].isin([1, 2])]["review_id"].nunique()
-                    ),
-                    "Without Developer Reply": int(
-                        group[
-                            group["reply_content"].fillna("").str.strip() == ""
-                        ]["review_id"].nunique()
-                    )
-                })
-
-            problem_summary = pd.DataFrame(summary_rows)
-            problem_summary = problem_summary.sort_values(
-                "Review Count", ascending=False
+            page_limited = int(
+                (coverage["status"] == "page_limit").sum()
+            )
+            source_ended = int(
+                (coverage["status"] == "source_exhausted").sum()
+            )
+            errors = int(
+                (coverage["status"] == "error").sum()
             )
 
-            st.subheader("Problem Distribution")
-            st.bar_chart(
-                problem_summary.set_index("Problem Category")["Review Count"]
-            )
+            a, b, c, d = st.columns(4)
+            a.metric("Date Boundary Reached", date_reached)
+            b.metric("Page Limit Reached", page_limited)
+            c.metric("Source Exhausted", source_ended)
+            d.metric("Collection Errors", errors)
 
-            st.subheader("Problem Counts & User Estimates")
+            status_labels = {
+                "date_boundary_reached": "Reached requested date boundary",
+                "source_exhausted": "Source ended before date boundary",
+                "page_limit": "Stopped at page limit",
+                "error": "Collection error",
+                "incremental_update_complete": "Incremental update complete (existing history reused)"
+            }
+
+            coverage_display = coverage.copy()
+            coverage_display["Result"] = (
+                coverage_display["status"].map(status_labels).fillna("Unknown")
+            )
+            coverage_display = coverage_display.rename(columns={
+                "country": "Country",
+                "language": "Language",
+                "pages_fetched": "Pages Fetched",
+                "observations_processed": "Observations Processed",
+                "unique_reviews_in_range": "Unique Review IDs",
+                "oldest_review_date": "Oldest Review",
+                "newest_review_date": "Newest Review",
+                "finished_at": "Last Collection"
+            })
+
             st.dataframe(
-                problem_summary,
+                coverage_display[[
+                    "Country", "Language", "Pages Fetched",
+                    "Observations Processed", "Unique Review IDs",
+                    "Oldest Review", "Newest Review", "Result",
+                    "Last Collection"
+                ]],
                 use_container_width=True,
                 hide_index=True
             )
 
             st.caption(
-                "Estimated Unique Reviewers uses distinct reviewer display names. "
-                "Dashboard-only estimate based on display names; it is not exported and is not a verified count of unique Google accounts."
+                "Reaching the requested date boundary or exhausting the source "
+                "does not prove that Google Play exposed every review."
             )
 
-            st.subheader("Problem Trends")
-            trend_df = problem_df.copy()
-            trend_df["Review Date"] = pd.to_datetime(
-                trend_df["review_date"], utc=True, errors="coerce"
-            ).dt.strftime("%Y-%m-%d")
-
-            trend_table = (
-                trend_df.groupby(
-                    ["Review Date", "problem_categories"]
-                )["review_id"]
-                .nunique()
-                .reset_index(name="Review Count")
-                .rename(columns={
-                    "problem_categories": "Problem Category"
-                })
-            )
-
-            trend_pivot = trend_table.pivot(
-                index="Review Date",
-                columns="Problem Category",
-                values="Review Count"
-            ).fillna(0)
-
-            if not trend_pivot.empty:
-                st.line_chart(trend_pivot)
-
-            st.subheader("Problem Severity by Star Rating")
-            severity = (
-                problem_df.groupby(
-                    ["problem_categories", "score"]
-                )["review_id"]
-                .nunique()
-                .reset_index(name="Reviews")
-                .rename(columns={
-                    "problem_categories": "Problem Category",
-                    "score": "Star Rating"
-                })
-            )
-            st.dataframe(
-                severity,
-                use_container_width=True,
-                hide_index=True
-            )
-
-            st.subheader("Unanswered Problem Reviews")
-            unanswered = problem_df[
-                problem_df["reply_content"].fillna("").str.strip() == ""
-            ].copy()
-
-            unanswered_summary = (
-                unanswered.groupby("problem_categories")["review_id"]
-                .nunique()
-                .sort_values(ascending=False)
-                .reset_index()
-                .rename(columns={
-                    "problem_categories": "Problem Category",
-                    "review_id": "Unanswered Reviews"
-                })
-            )
-            st.dataframe(
-                unanswered_summary,
-                use_container_width=True,
-                hide_index=True
-            )
-
-            st.subheader("Customer Voice — Original Review Examples")
-            selected_problem = st.selectbox(
-                "Select Problem Category",
-                problem_summary["Problem Category"].tolist()
-            )
-
-            examples = problem_df[
-                problem_df["problem_categories"] == selected_problem
-            ].sort_values("review_date", ascending=False).head(10)
-
-            for _, row in examples.iterrows():
-                with st.container(border=True):
-                    st.write(
-                        f"**{int(row['score'])} Stars** | "
-                        f"{row['reviewer'] or 'Unknown reviewer'}"
-                    )
-                    st.write(row["content"])
-                    st.caption(
-                        f"Review date: {row['review_date']} | "
-                        f"Developer reply: "
-                        f"{'Yes' if str(row['reply_content'] or '').strip() else 'No'}"
-                    )
+            if page_limited:
+                st.warning(
+                    "Some locales reached the maximum page limit. "
+                    "Their coverage is not confirmed."
+                )
+            if errors:
+                st.error(
+                    "Some locales had collection errors. Review their results."
+                )
 
 
+        # =========================================================
 
-
-    # =========================================================
-
-elif active_section == "Coverage & Accuracy":
-    st.header("Coverage & Accuracy Check")
-    coverage = load_coverage(app_id, days)
-    # Coverage must describe the same selected audit scope as the review data.
-    if not coverage.empty:
-        if country != "Global":
-            coverage = coverage[coverage["country"] == COUNTRIES[country]["code"]]
-        if languages:
-            coverage = coverage[coverage["language"].isin(languages)]
-
-    if coverage.empty:
-        st.info(
-            "No coverage history yet. Run Collect Reviews to record "
-            "country and language collection results."
-        )
-    else:
-        date_reached = int(
-            coverage["status"].isin([
-                "date_boundary_reached", "incremental_update_complete"
-            ]).sum()
-        )
-        page_limited = int(
-            (coverage["status"] == "page_limit").sum()
-        )
-        source_ended = int(
-            (coverage["status"] == "source_exhausted").sum()
-        )
-        errors = int(
-            (coverage["status"] == "error").sum()
-        )
-
-        a, b, c, d = st.columns(4)
-        a.metric("Date Boundary Reached", date_reached)
-        b.metric("Page Limit Reached", page_limited)
-        c.metric("Source Exhausted", source_ended)
-        d.metric("Collection Errors", errors)
-
-        status_labels = {
-            "date_boundary_reached": "Reached requested date boundary",
-            "source_exhausted": "Source ended before date boundary",
-            "page_limit": "Stopped at page limit",
-            "error": "Collection error",
-            "incremental_update_complete": "Incremental update complete (existing history reused)"
-        }
-
-        coverage_display = coverage.copy()
-        coverage_display["Result"] = (
-            coverage_display["status"].map(status_labels).fillna("Unknown")
-        )
-        coverage_display = coverage_display.rename(columns={
-            "country": "Country",
-            "language": "Language",
-            "pages_fetched": "Pages Fetched",
-            "observations_processed": "Observations Processed",
-            "unique_reviews_in_range": "Unique Review IDs",
-            "oldest_review_date": "Oldest Review",
-            "newest_review_date": "Newest Review",
-            "finished_at": "Last Collection"
-        })
-
-        st.dataframe(
-            coverage_display[[
-                "Country", "Language", "Pages Fetched",
-                "Observations Processed", "Unique Review IDs",
-                "Oldest Review", "Newest Review", "Result",
-                "Last Collection"
-            ]],
-            use_container_width=True,
-            hide_index=True
-        )
-
+elif dashboard_tabs[3].open:
+    with dashboard_tabs[3]:
+        df = load_data(app_id, days, country, languages, stars, reply_status)
+        audit_df = load_audit_data(app_id, days, country, languages)
+        st.header("Review Records")
         st.caption(
-            "Reaching the requested date boundary or exhausting the source "
-            "does not prove that Google Play exposed every review."
+            "These filters narrow only the individual records shown here. "
+            "They do not change Overview, Problem Intelligence, audit statistics or the PDF."
         )
 
-        if page_limited:
-            st.warning(
-                "Some locales reached the maximum page limit. "
-                "Their coverage is not confirmed."
-            )
-        if errors:
-            st.error(
-                "Some locales had collection errors. Review their results."
-            )
-
-
-    # =========================================================
-
-elif active_section == "Review Records":
-    df = load_data(app_id, days, country, languages, stars, reply_status)
-    audit_df = load_audit_data(app_id, days, country, languages)
-    st.header("Review Records")
-    st.caption(
-        "These filters narrow only the individual records shown here. "
-        "They do not change Overview, Problem Intelligence, audit statistics or the PDF."
-    )
-
-    if df.empty:
-        st.info("No review records match the selected exploration filters.")
-    else:
-        records_view = df.copy()
-        records_view["Problem Categories"] = records_view["content"].apply(
-            lambda value: ", ".join(classify_review(value)) or "Unmatched"
-        )
-        category_options = ["All Categories"] + sorted(
-            category for category in PROBLEM_KEYWORDS.keys()
-        ) + ["Unmatched"]
-        selected_record_category = st.selectbox(
-            "Problem Category", category_options, key="review_records_category"
-        )
-        if selected_record_category != "All Categories":
-            if selected_record_category == "Unmatched":
-                records_view = records_view[
-                    records_view["Problem Categories"] == "Unmatched"
-                ]
-            else:
-                records_view = records_view[
-                    records_view["Problem Categories"].str.split(", ").apply(
-                        lambda values: selected_record_category in values
-                    )
-                ]
-
-        st.caption(
-            f"Showing {len(records_view):,} records after exploration filters; "
-            f"{len(audit_df):,} reviews remain in the complete audit scope."
-        )
-        if records_view.empty:
-            st.info("No records match this category.")
+        if df.empty:
+            st.info("No review records match the selected exploration filters.")
         else:
-            records_view["Reply Status"] = records_view[
-                "reply_content"
-            ].fillna("").str.strip().apply(
-                lambda value: "With Reply" if value else "Without Reply"
+            records_view = df.copy()
+            records_view["Problem Categories"] = records_view["content"].apply(
+                lambda value: ", ".join(classify_review(value)) or "Unmatched"
             )
-
-            records_view["Review Date"] = records_view[
-                "review_date"
-            ].dt.strftime("%Y-%m-%d %H:%M UTC")
-
-            records_view = records_view.rename(columns={
-                "review_id": "Review ID",
-                "reviewer": "Reviewer",
-                "content": "Review",
-                "score": "Stars",
-                "app_version": "App Version",
-                "reply_content": "Developer Reply",
-                "reply_date": "Reply Date"
-            })
-
-            columns = [
-                "Review ID", "Reviewer", "Review", "Stars",
-                "Review Date", "App Version", "Developer Reply",
-                "Reply Status", "Problem Categories"
-            ]
-            st.dataframe(
-                records_view[columns],
-                use_container_width=True,
-                hide_index=True
+            category_options = ["All Categories"] + sorted(
+                category for category in PROBLEM_KEYWORDS.keys()
+            ) + ["Unmatched"]
+            selected_record_category = st.selectbox(
+                "Problem Category", category_options, key="review_records_category"
             )
+            if selected_record_category != "All Categories":
+                if selected_record_category == "Unmatched":
+                    records_view = records_view[
+                        records_view["Problem Categories"] == "Unmatched"
+                    ]
+                else:
+                    records_view = records_view[
+                        records_view["Problem Categories"].str.split(", ").apply(
+                            lambda values: selected_record_category in values
+                        )
+                    ]
+
+            st.caption(
+                f"Showing {len(records_view):,} records after exploration filters; "
+                f"{len(audit_df):,} reviews remain in the complete audit scope."
+            )
+            if records_view.empty:
+                st.info("No records match this category.")
+            else:
+                records_view["Reply Status"] = records_view[
+                    "reply_content"
+                ].fillna("").str.strip().apply(
+                    lambda value: "With Reply" if value else "Without Reply"
+                )
+
+                records_view["Review Date"] = records_view[
+                    "review_date"
+                ].dt.strftime("%Y-%m-%d %H:%M UTC")
+
+                records_view = records_view.rename(columns={
+                    "review_id": "Review ID",
+                    "reviewer": "Reviewer",
+                    "content": "Review",
+                    "score": "Stars",
+                    "app_version": "App Version",
+                    "reply_content": "Developer Reply",
+                    "reply_date": "Reply Date"
+                })
+
+                columns = [
+                    "Review ID", "Reviewer", "Review", "Stars",
+                    "Review Date", "App Version", "Developer Reply",
+                    "Reply Status", "Problem Categories"
+                ]
+                st.dataframe(
+                    records_view[columns],
+                    use_container_width=True,
+                    hide_index=True
+                )
 
 
-    # =========================================================
+        # =========================================================
 
-elif active_section == "AI Audit Export":
-    audit_df = load_audit_data(app_id, days, country, languages)
-    st.header("Generate Client Audit")
-    st.caption("Prepare the report once, then download the already-generated PDF. Downloading will not rerun collection or rebuild the report.")
-    audit_coverage = load_coverage(app_id, days)
-    if not audit_coverage.empty:
-        if country != "Global":
-            audit_coverage = audit_coverage[audit_coverage["country"] == COUNTRIES[country]["code"]]
-        if languages:
-            audit_coverage = audit_coverage[audit_coverage["language"].isin(languages)]
-    pilot_fee = st.text_input("Proposed pilot fee", value="USD 2,000", key="audit_pilot_fee")
+elif dashboard_tabs[4].open:
+    with dashboard_tabs[4]:
+        audit_df = load_audit_data(app_id, days, country, languages)
+        st.header("Generate Client Audit")
+        st.caption("Prepare the report once, then download the already-generated PDF. Downloading will not rerun collection or rebuild the report.")
+        audit_coverage = load_coverage(app_id, days)
+        if not audit_coverage.empty:
+            if country != "Global":
+                audit_coverage = audit_coverage[audit_coverage["country"] == COUNTRIES[country]["code"]]
+            if languages:
+                audit_coverage = audit_coverage[audit_coverage["language"].isin(languages)]
+        pilot_fee = st.text_input("Proposed pilot fee", value="USD 2,000", key="audit_pilot_fee")
 
-    total_for_pdf = len(audit_df)
-    if total_for_pdf == 0:
-        st.warning("No reviews are available for this audit scope yet. Collect reviews before generating the client report.")
-    else:
-        reply_mask_pdf = audit_df["reply_content"].fillna("").astype(str).str.strip().ne("")
-        a, b, c, d = st.columns(4)
-        a.metric("Unique reviews", f"{total_for_pdf:,}")
-        b.metric("Without public reply", f"{int((~reply_mask_pdf).sum()):,}")
-        c.metric("Negative reviews (1–3 stars)", f"{int(audit_df['score'].isin([1,2,3]).sum()):,}")
-        d.metric("Locales with coverage records", f"{len(audit_coverage):,}")
-        st.info("The PDF uses all matching 1–5 star reviews. Reviewer names, review IDs and raw identifying fields are excluded from the client report.")
+        total_for_pdf = len(audit_df)
+        if total_for_pdf == 0:
+            st.warning("No reviews are available for this audit scope yet. Collect reviews before generating the client report.")
+        else:
+            reply_mask_pdf = audit_df["reply_content"].fillna("").astype(str).str.strip().ne("")
+            a, b, c, d = st.columns(4)
+            a.metric("Unique reviews", f"{total_for_pdf:,}")
+            b.metric("Without public reply", f"{int((~reply_mask_pdf).sum()):,}")
+            c.metric("Negative reviews (1–3 stars)", f"{int(audit_df['score'].isin([1,2,3]).sum()):,}")
+            d.metric("Locales with coverage records", f"{len(audit_coverage):,}")
+            st.info("The PDF uses all matching 1–5 star reviews. Reviewer names, review IDs and raw identifying fields are excluded from the client report.")
 
-        newest_review = ""
-        if "review_date" in audit_df.columns and not audit_df.empty:
-            newest_review = str(audit_df["review_date"].max())
-        pdf_signature = "|".join([
-            app_id, str(days), country, ",".join(sorted(languages)),
-            pilot_fee.strip(), str(total_for_pdf), newest_review
-        ])
-        prepared_signature = st.session_state.get("prepared_pdf_signature")
-        prepared_pdf = st.session_state.get("prepared_pdf")
+            newest_review = ""
+            if "review_date" in audit_df.columns and not audit_df.empty:
+                newest_review = str(audit_df["review_date"].max())
+            pdf_signature = "|".join([
+                app_id, str(days), country, ",".join(sorted(languages)),
+                pilot_fee.strip(), str(total_for_pdf), newest_review
+            ])
+            prepared_signature = st.session_state.get("prepared_pdf_signature")
+            prepared_pdf = st.session_state.get("prepared_pdf")
 
-        if prepared_signature != pdf_signature:
-            st.caption("The current filters or report settings differ from the last prepared PDF. Prepare a fresh report before downloading.")
-            prepared_pdf = None
-
-        if st.button("Prepare Audit PDF", type="primary", use_container_width=True, key="prepare_audit_pdf"):
-            try:
-                with st.spinner("Preparing the client PDF from stored review data…"):
-                    pdf_bytes = build_branded_audit_pdf(
-                        app_name=app_name, app_id=app_id, days=days,
-                        country=country, languages=languages,
-                        audit_df=audit_df, coverage_df=audit_coverage,
-                        problem_data=build_problem_data(audit_df),
-                        pilot_fee=pilot_fee.strip() or "To be agreed"
-                    )
-                st.session_state["prepared_pdf"] = pdf_bytes
-                st.session_state["prepared_pdf_signature"] = pdf_signature
-                st.session_state["prepared_pdf_name"] = (
-                    re.sub(r"[^A-Za-z0-9_-]+", "_", app_name).strip("_") or "App"
-                ) + "_Brandfury_Opportunity_Audit.pdf"
-                st.success(f"PDF prepared successfully ({len(pdf_bytes):,} bytes). You can now download it below.")
-                prepared_pdf = pdf_bytes
-            except Exception as error:
-                st.error(f"PDF preparation failed: {type(error).__name__}: {error}")
-                st.session_state.pop("prepared_pdf", None)
-                st.session_state.pop("prepared_pdf_signature", None)
+            if prepared_signature != pdf_signature:
+                st.caption("The current filters or report settings differ from the last prepared PDF. Prepare a fresh report before downloading.")
                 prepared_pdf = None
 
-        if (prepared_pdf is not None and
-                st.session_state.get("prepared_pdf_signature") == pdf_signature):
-            st.download_button(
-                "Download Prepared Brandfury Audit (PDF)",
-                data=prepared_pdf,
-                file_name=st.session_state.get("prepared_pdf_name", "Brandfury_Audit.pdf"),
-                mime="application/pdf",
-                use_container_width=True,
-                key="download_prepared_audit_pdf"
-            )
-            st.caption("This download serves the prepared PDF bytes. It does not run collection, analysis or PDF generation again.")
+            if st.button("Prepare Audit PDF", type="primary", use_container_width=True, key="prepare_audit_pdf"):
+                try:
+                    with st.spinner("Preparing the client PDF from stored review data…"):
+                        pdf_bytes = build_branded_audit_pdf(
+                            app_name=app_name, app_id=app_id, days=days,
+                            country=country, languages=languages,
+                            audit_df=audit_df, coverage_df=audit_coverage,
+                            problem_data=build_problem_data(audit_df),
+                            pilot_fee=pilot_fee.strip() or "To be agreed"
+                        )
+                    st.session_state["prepared_pdf"] = pdf_bytes
+                    st.session_state["prepared_pdf_signature"] = pdf_signature
+                    st.session_state["prepared_pdf_name"] = (
+                        re.sub(r"[^A-Za-z0-9_-]+", "_", app_name).strip("_") or "App"
+                    ) + "_Brandfury_Opportunity_Audit.pdf"
+                    st.success(f"PDF prepared successfully ({len(pdf_bytes):,} bytes). You can now download it below.")
+                    prepared_pdf = pdf_bytes
+                except Exception as error:
+                    st.error(f"PDF preparation failed: {type(error).__name__}: {error}")
+                    st.session_state.pop("prepared_pdf", None)
+                    st.session_state.pop("prepared_pdf_signature", None)
+                    prepared_pdf = None
+
+            if (prepared_pdf is not None and
+                    st.session_state.get("prepared_pdf_signature") == pdf_signature):
+                st.download_button(
+                    "Download Prepared Brandfury Audit (PDF)",
+                    data=prepared_pdf,
+                    file_name=st.session_state.get("prepared_pdf_name", "Brandfury_Audit.pdf"),
+                    mime="application/pdf",
+                    use_container_width=True,
+                    key="download_prepared_audit_pdf"
+                )
+                st.caption("This download serves the prepared PDF bytes. It does not run collection, analysis or PDF generation again.")
 
 # =========================================================
 # FOOTER
