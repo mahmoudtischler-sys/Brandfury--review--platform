@@ -6,3 +6,7 @@ openpyxl>=3.1
 reportlab>=4.2
 python-docx>=1.1.2
 pyspellchecker>=0.8.2
+arabic-reshaper
+python-bidi
+langdetect
+lingua-language-detector>=2.1.1
