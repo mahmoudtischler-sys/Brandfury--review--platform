@@ -8,6 +8,22 @@ from collections import Counter
 
 import pandas as pd
 import streamlit as st
+
+try:
+    from lingua import Language, LanguageDetectorBuilder
+    LANGUAGE_DETECTOR = LanguageDetectorBuilder.from_all_languages().build()
+    AUDIT_LANGUAGE_DETECTOR = LanguageDetectorBuilder.from_languages(
+        Language.ENGLISH,
+        Language.FRENCH,
+        Language.ARABIC,
+        Language.SPANISH,
+        Language.PORTUGUESE
+    ).build()
+    LANGUAGE_DETECTION_AVAILABLE = True
+except Exception:
+    LANGUAGE_DETECTOR = None
+    AUDIT_LANGUAGE_DETECTOR = None
+    LANGUAGE_DETECTION_AVAILABLE = False
 import matplotlib.pyplot as plt
 from google_play_scraper import Sort, app as gp_app, reviews as gp_reviews
 from reportlab.lib import colors
@@ -72,7 +88,7 @@ LANGUAGE_SOURCE_MARKETS = {
 AUDIT_DAYS = 60
 MAX_PAGES_PER_LOCALE = 50
 PAGE_SIZE = 100
-APP_VERSION = "1.2.7"
+APP_VERSION = "1.2.8"
 BRAND_EMAIL = "Brandfury.agency@outlook.com"
 BRAND_WEBSITE = "https://brandfurysolutions.blogspot.com/"
 BRAND_WHATSAPP = "https://wa.me/351928305852"
@@ -146,6 +162,85 @@ def resolve_play_store_app(package_id, language="en", country="us"):
     if not resolved_name:
         raise ValueError("Google Play did not return an application title for this package ID.")
     return details
+
+DETECTED_LANGUAGE_NAMES = {
+    "ar": "Arabic", "de": "German", "en": "English", "es": "Spanish",
+    "fr": "French", "pt": "Portuguese", "it": "Italian", "nl": "Dutch",
+    "tr": "Turkish", "ru": "Russian", "uk": "Ukrainian", "pl": "Polish",
+    "sv": "Swedish", "da": "Danish", "no": "Norwegian", "fi": "Finnish",
+    "el": "Greek", "he": "Hebrew", "hi": "Hindi", "id": "Indonesian",
+    "ja": "Japanese", "ko": "Korean", "zh-cn": "Chinese (Simplified)",
+    "th": "Thai", "vi": "Vietnamese", "cs": "Czech", "ro": "Romanian",
+    "hu": "Hungarian", "fa": "Persian", "ur": "Urdu", "bn": "Bengali",
+    "et": "Estonian", "ca": "Catalan",
+    "af": "Afrikaans", "so": "Somali", "hr": "Croatian", "tl": "Filipino (Tagalog)",
+    "cy": "Welsh", "sq": "Albanian",
+}
+
+def detect_review_language(review_text, collection_language):
+    """Detect review language while avoiding forced classifications."""
+    text_value = safe_text(review_text).strip()
+
+    if not LANGUAGE_DETECTION_AVAILABLE or LANGUAGE_DETECTOR is None or not text_value:
+        return "und", "Undetermined", 0.0, "Unable to detect"
+
+    try:
+        all_scores = LANGUAGE_DETECTOR.compute_language_confidence_values(text_value)
+        if not all_scores:
+            return "und", "Undetermined", 0.0, "Unable to detect"
+
+        best = all_scores[0]
+        code = str(best.language.iso_code_639_1).split(".")[-1].lower()
+        selected_scores = all_scores
+
+        audit_codes = {"en", "fr", "ar", "es", "pt"}
+
+        if code in audit_codes and AUDIT_LANGUAGE_DETECTOR is not None:
+            audit_scores = AUDIT_LANGUAGE_DETECTOR.compute_language_confidence_values(text_value)
+            if audit_scores:
+                audit_code = str(audit_scores[0].language.iso_code_639_1).split(".")[-1].lower()
+                if audit_code == code:
+                    selected_scores = audit_scores
+
+        best = selected_scores[0]
+        confidence = float(best.value)
+        second_probability = float(selected_scores[1].value) if len(selected_scores) > 1 else 0.0
+        margin = confidence - second_probability
+
+        if len(text_value) < 20:
+            minimum_confidence = 0.60
+            minimum_margin = 0.25
+        else:
+            minimum_confidence = 0.65
+            minimum_margin = 0.20
+
+        if confidence < minimum_confidence or margin < minimum_margin:
+            return "und", "Undetermined", round(confidence, 3), "Unable to detect"
+
+        code = str(best.language.iso_code_639_1).split(".")[-1].lower()
+        name = best.language.name.title().replace("_", " ")
+        collection_code = str(collection_language).lower().split("-")[0]
+        match = "Match" if code == collection_code else "Mismatch"
+
+        return code, name, round(confidence, 3), match
+
+    except Exception:
+        return "und", "Undetermined", 0.0, "Unable to detect"
+
+def enrich_review_languages(df):
+    """Add detected-language fields without changing source-market fields."""
+    if df.empty:
+        for column in ("detected_language", "detected_language_name", "language_detection_confidence", "language_match"):
+            df[column] = pd.Series(dtype="object")
+        return df
+    detected = [detect_review_language(row.get("review_text", ""), row.get("language", ""))
+                for _, row in df.iterrows()]
+    df = df.copy()
+    df["detected_language"] = [item[0] for item in detected]
+    df["detected_language_name"] = [item[1] for item in detected]
+    df["language_detection_confidence"] = [item[2] for item in detected]
+    df["language_match"] = [item[3] for item in detected]
+    return df
 
 def normalise_review(raw, country, language):
     at = raw.get("at")
@@ -314,7 +409,8 @@ def build_analysis(df):
     start = time.perf_counter()
     if df.empty:
         result = {"summary": {}, "markets": pd.DataFrame(), "languages": pd.DataFrame(),
-                  "ratings": pd.DataFrame(), "sentiments": pd.DataFrame(), "themes": pd.DataFrame()}
+                  "detected_languages": pd.DataFrame(), "ratings": pd.DataFrame(),
+                  "sentiments": pd.DataFrame(), "themes": pd.DataFrame()}
         return result, time.perf_counter() - start
     work = df.copy()
     classified = work.apply(classify_review, axis=1)
@@ -353,11 +449,16 @@ def build_analysis(df):
         source_markets=("country", lambda values: ", ".join(sorted(set(values.dropna().astype(str))))),
     ).reset_index()
     languages["reply_coverage_pct"] = languages["developer_replies"] / languages["reviews"] * 100
+    detected_languages = work.groupby("detected_language_name", dropna=False).size().reset_index(name="reviews")
+    detected_languages = detected_languages.rename(columns={"detected_language_name": "detected_language"})
+    detected_languages["share_pct"] = detected_languages["reviews"] / n * 100
+    detected_languages = detected_languages.sort_values("reviews", ascending=False)
     theme_counter = Counter()
     for values in work["themes"]:
         theme_counter.update(values)
     themes = pd.DataFrame(theme_counter.most_common(), columns=["theme", "reviews"])
-    result = {"summary": summary, "markets": markets, "languages": languages, "ratings": ratings,
+    result = {"summary": summary, "markets": markets, "languages": languages,
+              "detected_languages": detected_languages, "ratings": ratings,
               "sentiments": sentiments, "themes": themes, "classified": work}
     return result, time.perf_counter() - start
 
@@ -698,6 +799,21 @@ def generate_pdf(meta, analysis, locale_results):
                                                "Review volume by selected language", ylabel="Reviews"),
                              width=145*mm, height=58*mm))
 
+    story.append(Paragraph("Detected language in review text", styles["BFSection"]))
+    story.append(Paragraph("This is an automated estimate of the language actually written in each review, independent of the Google Play collection locale. Reviews are assigned a language only when the automated detector has sufficient confidence. Short or ambiguous reviews may remain undetermined.", styles["BFSmall"]))
+    detected_rows = [["Detected language", "Reviews", "Share"]]
+    for _, row in analysis.get("detected_languages", pd.DataFrame()).iterrows():
+        detected_rows.append([str(row["detected_language"]), f"{int(row['reviews']):,}", f"{row['share_pct']:.1f}%"])
+    if len(detected_rows) == 1:
+        detected_rows.append(["No data", "0", "0.0%"])
+    detected_table = Table(detected_rows, colWidths=[75*mm, 35*mm, 35*mm], repeatRows=1)
+    detected_table.setStyle(TableStyle([("BACKGROUND", (0,0), (-1,0), colors.HexColor(NAVY)),
+        ("TEXTCOLOR", (0,0), (-1,0), colors.white), ("FONTNAME", (0,0), (-1,-1), font_name),
+        ("FONTSIZE", (0,0), (-1,-1), 7.5), ("GRID", (0,0), (-1,-1), .35, colors.HexColor("#d5dbe5")),
+        ("ROWBACKGROUNDS", (0,1), (-1,-1), [colors.white, colors.HexColor(PALE)]),
+        ("TOPPADDING", (0,0), (-1,-1), 4), ("BOTTOMPADDING", (0,0), (-1,-1), 4)]))
+    story.append(detected_table)
+
     story.append(Paragraph("5. Recurring customer feedback themes", styles["BFSection"]))
     story.append(Paragraph("Themes are identified using transparent keyword matching. A review may match more than one theme; theme totals therefore do not necessarily sum to the total review count.", styles["BFSmall"]))
     if analysis["themes"].empty:
@@ -764,7 +880,7 @@ def generate_pdf(meta, analysis, locale_results):
     story.append(Paragraph(
         "Methodology: newest-first Google Play review retrieval, rolling 60-day cutoff, up to 50 pages per language stream, and global deduplication by review ID. "
         f"Selected designated source markets: {selected_market_text}. "
-        "Results represent the selected source-market samples and are not worldwide language totals. Google Play availability, pagination, throttling and locale behavior may affect completeness. Sentiment and theme labels are analytical indicators and should be validated against the underlying review text.", styles["BFSmall"]))
+        "The source language field records the collection locale; detected language is estimated separately from the review text. Short or ambiguous text may be marked undetermined, and automated language detection can be imperfect. Results represent the selected source-market samples and are not worldwide language totals. Google Play availability, pagination, throttling and locale behavior may affect completeness. Sentiment and theme labels are analytical indicators and should be validated against the underlying review text.", styles["BFSmall"]))
 
     story.append(Paragraph("9. Contact Brandfury", styles["BFSection"]))
     contact = (f'Email: <link href="mailto:{BRAND_EMAIL}" color="{ORANGE}">{BRAND_EMAIL}</link><br/>'
@@ -1000,6 +1116,21 @@ def make_word_report(meta, df, locale_results, analysis):
     else:
         doc.add_paragraph('No market-level data available.')
 
+    detected_df = analysis.get("detected_languages", pd.DataFrame())
+    doc.add_heading("Detected-language breakdown", level=2)
+
+    if not detected_df.empty:
+        detected_rows = []
+        for _, detected_row in detected_df.iterrows():
+            detected_rows.append([
+                safe_text(detected_row.get("detected_language", "Undetermined")),
+                int(detected_row.get("reviews", 0)),
+                f"{float(detected_row.get('share_pct', 0)):.1f}%"
+            ])
+        add_table(["Detected language", "Reviews", "Share"], detected_rows)
+    else:
+        doc.add_paragraph("No detected-language data available.")
+
     doc.add_heading('3. Rating distribution', level=1)
     ratings = analysis.get('ratings', pd.DataFrame())
     if not ratings.empty:
@@ -1067,7 +1198,8 @@ def make_word_report(meta, df, locale_results, analysis):
             star_label = 'star' if rating_value == '1' else 'stars'
             country = safe_text(getattr(row, 'country', ''))
             language = safe_text(getattr(row, 'language', ''))
-            doc.add_heading(f"Example {idx} · {rating_value} {star_label} · {country} / {language} · {date_text}", level=2)
+            detected_language = safe_text(getattr(row, 'detected_language_name', 'Undetermined'))
+            doc.add_heading(f"Example {idx} · {rating_value} {star_label} · {country} / source {language} · detected {detected_language} · {date_text}", level=2)
             review_text = safe_text(getattr(row, 'review_text', '')) or '[No written review text]'
             review_para = doc.add_paragraph(review_text)
             protected_review_paragraphs.append(review_para)
@@ -1097,7 +1229,7 @@ def make_word_report(meta, df, locale_results, analysis):
                             client_coverage_label(item.get('status'))])
     if locale_rows:
         add_table(['Source market', 'Language', 'Reviews', 'Pages requested', 'Coverage'], locale_rows)
-    doc.add_paragraph('Methodology: newest-first Google Play review retrieval, rolling 60-day cutoff, up to 50 pages per language stream, and deduplication by review ID. Results represent selected source-market samples and are not worldwide language totals. Google Play availability, pagination, throttling and locale behavior may affect completeness. Sentiment and theme labels are analytical indicators and should be validated against the underlying review text.')
+    doc.add_paragraph('Methodology: newest-first Google Play review retrieval, rolling 60-day cutoff, up to 50 pages per language stream, and deduplication by review ID. The source language field records the collection locale; detected language is estimated separately from the review text. Short or ambiguous text may be marked undetermined, and automated language detection can be imperfect. Results represent selected source-market samples and are not worldwide language totals. Google Play availability, pagination, throttling and locale behavior may affect completeness. Sentiment and theme labels are analytical indicators and should be validated against the underlying review text.')
 
     doc.add_heading('10. Brandfury opportunities and proposed support', level=1)
     negative_count = int(summary.get('one_two', 0))
@@ -1331,6 +1463,7 @@ if submitted:
                 df = df.drop_duplicates(subset=["review_id"]).reset_index(drop=True)
                 df = df[df["date_utc"].notna()].copy()
                 df = df[df["date_utc"] >= cutoff].copy()
+            df = enrich_review_languages(df)
             analysis, analysis_seconds = build_analysis(df)
             st.session_state.audit_df = df
             st.session_state.audit_meta = {
@@ -1461,9 +1594,13 @@ if nav == "Executive overview":
 elif nav == "Language performance":
     st.subheader("Language performance")
     st.caption("Each language is collected from its designated source market; this is not a worldwide language census.")
+    st.markdown("**Collection locale (market / query language)**")
     st.dataframe(analysis["languages"], use_container_width=True, hide_index=True)
     if not analysis["languages"].empty:
-        st.image(make_chart_bytes(analysis["languages"], "language", "reviews", "Reviews by language"), width="stretch")
+        st.image(make_chart_bytes(analysis["languages"], "language", "reviews", "Reviews by collection locale"), width="stretch")
+    st.markdown("**Detected language actually used in review text**")
+    st.caption("Automated estimates of the language used in review text; short or ambiguous reviews may remain undetermined.")
+    st.dataframe(analysis.get("detected_languages", pd.DataFrame()), use_container_width=True, hide_index=True)
 
 elif nav == "Rating distribution":
     st.subheader("Rating distribution")
@@ -1485,8 +1622,9 @@ elif nav == "Negative feedback":
     if negatives.empty:
         st.info("No negative reviews were identified in this dataset.")
     else:
-        display_cols = ["country", "language", "date_utc", "rating", "review_text", "has_developer_reply"]
-        st.dataframe(negatives[display_cols].sort_values("date_utc", ascending=False),
+        display_cols = ["country", "language", "detected_language_name", "language_match", "date_utc", "rating", "review_text", "has_developer_reply"]
+        review_view = negatives[display_cols].rename(columns={"language": "collection_language", "detected_language_name": "detected_language"})
+        st.dataframe(review_view.sort_values("date_utc", ascending=False),
                      use_container_width=True, hide_index=True)
 
 elif nav == "Recurring themes":
